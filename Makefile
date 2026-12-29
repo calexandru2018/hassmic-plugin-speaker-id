@@ -61,7 +61,20 @@ key:
 	@mkdir -p secrets keys
 	python3 sdk/plugcheck.py keygen secrets/author.key keys/author.pub
 
-test: build/$(ID)-host build/$(ID) models/ecapa512_fp16.spk
+CHECK_SRC := tests/correctness.c src/ecapa.c src/spkmodel.c
+
+build/correctness-host: $(CHECK_SRC) $(HDR)
+	@mkdir -p build
+	$(HOST_CC) $(CFLAGS) $(CHECK_SRC) -lm -o $@
+
+build/correctness: $(CHECK_SRC) $(HDR)
+	@mkdir -p build
+	$(if $(PLUGIN_CC),,$(error no musl toolchain: install zig, or set PLUGIN_CC))
+	$(PLUGIN_CC) $(CFLAGS) $(CHECK_SRC) -lm -o $@
+
+test: build/$(ID)-host build/$(ID) build/correctness-host build/correctness models/ecapa512_fp16.spk
+	build/correctness-host models/ecapa512_fp16.spk
+	$(QEMU) build/correctness models/ecapa512_fp16.spk
 	$(PY) tools/broker_test.py build/$(ID)-host models/ecapa512_fp16.spk
 	$(PY) tools/broker_test.py build/$(ID) models/ecapa512_fp16.spk --qemu $(QEMU)
 

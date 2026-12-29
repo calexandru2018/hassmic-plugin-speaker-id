@@ -31,6 +31,24 @@ REQUIRES = list(json.load(open(os.path.join(os.path.dirname(__file__), "..", "ma
 def clip(path, sec):
     x = np.fromfile(path, np.int16); n = int(sec * 16000); st = max(0, len(x) // 2 - n // 2)
     return x[st:st + n]
+
+def competing_speech(target, background, snr_db):
+    # Fixed crops, matched by RMS before setting the target-to-background ratio.
+    x, y = (clip(path, 2).astype(np.float64) for path in (target, background))
+    n = min(len(x), len(y))
+    x, y = x[:n], y[:n]
+    mix = x / np.linalg.norm(x) + y / np.linalg.norm(y) * 10 ** (-snr_db / 20)
+    return np.rint(mix * (30000 / np.max(np.abs(mix)))).astype(np.int16)
+
+def profiles(record):
+    # SPV3 has a mutable statistics header and trailing unknown pool. Compare
+    # every byte of the three voice records, including ages and sample counts.
+    magic, version, _, slots, samples, pool = struct.unpack_from("<6I", record)
+    assert (magic, version, slots, samples) == (0x33565053, 3, 3, 8)
+    end = 44 + slots * (16 + samples * (4 + 4 + 192))
+    assert len(record) == end + pool * (4 + 192)
+    return record[44:end]
+
 by = {}
 for f in sorted(glob.glob(os.path.join(a.data, "*.s16"))):
     by.setdefault(int(os.path.basename(f).split("_")[0]), []).append(f)
@@ -158,16 +176,18 @@ for slot, (spkr, name) in enumerate([(A, "Anna"), (B, "Ben"), (C, "Carl")], 1):
 st = p.states["statistics"]
 say("Anna 3" in st and "Ben 3" in st and "Carl 3" in st, f"statistics: '{st}'")
 
-hits = wrong = total = 0
+hits = wrong = unknowns = false_accepts = total = 0
 ntest = 1 if a.quick else 4
 for slot, spkr in [(1, A), (2, B), (3, C)]:
     for f in by[spkr][3:3 + ntest]:
-        v = req(p, f); total += 1; hits += v == slot; wrong += v not in (slot, 0)
+        v = req(p, f); total += 1; hits += v == slot
+        wrong += v not in (slot, 0); unknowns += v == 0
         print(f"     voice {slot} -> {v}   ({p.states['statistics'].split('| last: ')[-1]})")
 say(wrong == 0 and hits >= total - (0 if a.quick else 2), f"told apart: {hits} of {total} right, {wrong} wrong")
 
 if not a.quick:
     got = [req(p, f) for f in by[D][:3]]
+    false_accepts += sum(v != 0 for v in got)
     say(got == [0, 0, 0], f"a fourth voice while all places are taken stays unknown: {got}")
     p.action("forget_2")
     say("press Forget Ben again" in p.states["statistics"], f"Forget voice 2, first press: '{p.states['statistics'].split('| ')[-1]}'")
@@ -189,7 +209,40 @@ p.wait(lambda k, b: p.states.get("statistics", "")[:1].isdigit(), 120 if a.qemu 
 say(p.states["statistics"].split(" | last")[0] == stats0, f"after a restart the statistics are the same: '{stats0}'")
 v = req(p, probe)
 say(v == v0 == 1, f"the same Anna request before and after the restart: Voice {v0} -> Voice {v}")
+if not a.quick:
+    # The first request after loading triggers an immediate save. Compare within
+    # this process so a quantization round trip cannot affect the comparison.
+    def saved():
+        return struct.unpack_from("<I", store["voices"], 24)[0] == p.count()
+
+    if not saved():
+        p.wait(lambda k, b: saved(), 5, "baseline profile save")
+    before = profiles(store["voices"])
+    rejected = struct.unpack_from("<I", store["voices"], 32)[0]
+    # B was forgotten and all slots are occupied. B alone is background speech.
+    v = req(p, by[B][5])
+    false_accepts += v != 0
+    say(v == 0, f"background only -> {v}")
+    count = p.count()
 rc = p.stop(); say(rc == 0, f"STOP: exit {rc}")
+
+if not a.quick:
+    total_saved, _, unknown_saved = struct.unpack_from("<3I", store["voices"], 24)
+    say(total_saved == count and unknown_saved == rejected + 1 and profiles(store["voices"]) == before,
+        "rejected background request persisted without changing any voice profile")
+
+    p = Plugin(store)
+    p.wait(lambda k, b: p.count() == count, 120 if a.qemu else 20, "profiles for competing speech")
+    for db, expected in ((18, 1), (12, 1), (0, 0)):
+        pcm = competing_speech(by[A][5], by[B][5], db)
+        v = p.request(pcm, run, per); run += 1
+        wrong += v not in (0, 1)
+        unknowns += v == 0
+        say(v == expected, f"voice 1 with competing speech at {db} dB -> {v}")
+    rc = p.stop(); say(rc == 0, f"STOP: exit {rc}")
+
+say(false_accepts == wrong == 0,
+    f"false accepts: {false_accepts}, wrong speaker: {wrong}, unknowns on known speech: {unknowns}")
 
 # ---- 2: the learned voice of 0.1.0 becomes Voice 1
 # (the sum of the voice prints of B's first three requests, as 0.1 kept a learned voice)
