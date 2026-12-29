@@ -1,4 +1,5 @@
 #include "ecapa.h"
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,16 +33,23 @@ struct ecapa {
     void  *ptrs[256];
     int    np;
     size_t bytes;
-    int    dry;      /* check only: names and sizes, no memory */
+    int    dry;      /* validate without expanding matrices or convolutions */
 };
 
-static float *ld(ecapa *e, const spk_model *m, const char *name, size_t numel, int *err)
+/* Trailing zeroes denote absent axes. All dimensions in a parsed tensor are positive. */
+static float *ld(ecapa *e, const spk_model *m, const char *name, uint32_t d0, uint32_t d1, uint32_t d2, int *err)
 {
     if (*err) return NULL;
     const spk_tensor *t = spk_model_find(m, name);
     if (!t) { fprintf(stderr, "ecapa: missing %s\n", name); *err = ECAPA_E_MISSING; return NULL; }
-    if (spk_tensor_numel(t) != numel) { fprintf(stderr, "ecapa: wrong size of %s\n", name); *err = ECAPA_E_SHAPE; return NULL; }
-    if (e->dry) return NULL;
+    int rank = d2 ? 3 : d1 ? 2 : 1;
+    if (t->ndim != rank || t->dims[0] != d0 || (d1 && t->dims[1] != d1) || (d2 && t->dims[2] != d2)) {
+        fprintf(stderr, "ecapa: wrong shape of %s\n", name);
+        *err = ECAPA_E_SHAPE;
+        return NULL;
+    }
+    if (e->dry && rank > 1) return NULL;
+    size_t numel = spk_tensor_numel(t);
     float *p = malloc(numel * sizeof(float));
     if (!p || e->np >= 256) { free(p); *err = ECAPA_E_NOMEM; return NULL; }
     spk_tensor_to_f32(t, p);
@@ -54,21 +62,27 @@ static void ld_conv(ecapa *e, const spk_model *m, const char *pfx, convp *c, int
 {
     char n[160];
     c->o = o; c->i = i; c->k = k;
-    snprintf(n, sizeof n, "%s.weight", pfx); c->w = ld(e, m, n, (size_t)o * i * k, err);
-    snprintf(n, sizeof n, "%s.bias", pfx);   c->b = ld(e, m, n, (size_t)o, err);
+    snprintf(n, sizeof n, "%s.weight", pfx); c->w = ld(e, m, n, o, i, k, err);
+    snprintf(n, sizeof n, "%s.bias", pfx);   c->b = ld(e, m, n, o, 0, 0, err);
 }
 
 static void ld_bn(ecapa *e, const spk_model *m, const char *pfx, bnp *bn, int c, int *err)
 {
     char n[160];
-    snprintf(n, sizeof n, "%s.weight", pfx);       float *g  = ld(e, m, n, c, err);
-    snprintf(n, sizeof n, "%s.bias", pfx);         float *be = ld(e, m, n, c, err);
-    snprintf(n, sizeof n, "%s.running_mean", pfx); float *mu = ld(e, m, n, c, err);
-    snprintf(n, sizeof n, "%s.running_var", pfx);  float *va = ld(e, m, n, c, err);
-    if (*err || e->dry) return;
+    snprintf(n, sizeof n, "%s.weight", pfx);       float *g  = ld(e, m, n, c, 0, 0, err);
+    snprintf(n, sizeof n, "%s.bias", pfx);         float *be = ld(e, m, n, c, 0, 0, err);
+    snprintf(n, sizeof n, "%s.running_mean", pfx); float *mu = ld(e, m, n, c, 0, 0, err);
+    snprintf(n, sizeof n, "%s.running_var", pfx);  float *va = ld(e, m, n, c, 0, 0, err);
+    if (*err) return;
     for (int i = 0; i < c; i++) {                  /* in place: g -> s, be -> b */
+        /* Include negative subnormals even with flush-to-zero enabled. Allow -0. */
+        uint32_t bits;
+        memcpy(&bits, &va[i], sizeof bits);
+        if (bits > 0x80000000u) { *err = ECAPA_E_VALUE; return; }
         double s = (double)g[i] / sqrt((double)va[i] + BN_EPS);
-        be[i] = (float)((double)be[i] - (double)mu[i] * s);
+        double b = (double)be[i] - (double)mu[i] * s;
+        if (fabs(s) > FLT_MAX || fabs(b) > FLT_MAX) { *err = ECAPA_E_VALUE; return; }
+        be[i] = (float)b;
         g[i] = (float)s;
     }
     bn->s = g; bn->b = be;
@@ -95,20 +109,20 @@ static int init_impl(ecapa **out, const spk_model *m, int dry)
         }
         snprintf(n, sizeof n, "model.layer%d.se_res2block.2.conv", b + 2); ld_conv(e, m, n, &k->c2, CH, CH, 1, &err);
         snprintf(n, sizeof n, "model.layer%d.se_res2block.2.bn", b + 2);   ld_bn(e, m, n, &k->bn2, CH, &err);
-        snprintf(n, sizeof n, "model.layer%d.se_res2block.3.linear1.weight", b + 2); k->se1w = ld(e, m, n, ATT * CH, &err);
-        snprintf(n, sizeof n, "model.layer%d.se_res2block.3.linear1.bias", b + 2);   k->se1b = ld(e, m, n, ATT, &err);
-        snprintf(n, sizeof n, "model.layer%d.se_res2block.3.linear2.weight", b + 2); k->se2w = ld(e, m, n, CH * ATT, &err);
-        snprintf(n, sizeof n, "model.layer%d.se_res2block.3.linear2.bias", b + 2);   k->se2b = ld(e, m, n, CH, &err);
+        snprintf(n, sizeof n, "model.layer%d.se_res2block.3.linear1.weight", b + 2); k->se1w = ld(e, m, n, ATT, CH, 0, &err);
+        snprintf(n, sizeof n, "model.layer%d.se_res2block.3.linear1.bias", b + 2);   k->se1b = ld(e, m, n, ATT, 0, 0, &err);
+        snprintf(n, sizeof n, "model.layer%d.se_res2block.3.linear2.weight", b + 2); k->se2w = ld(e, m, n, CH, ATT, 0, &err);
+        snprintf(n, sizeof n, "model.layer%d.se_res2block.3.linear2.bias", b + 2);   k->se2b = ld(e, m, n, CH, 0, 0, &err);
     }
     ld_conv(e, m, "model.conv", &e->conv, CC, CC, 1, &err);
-    e->p1w = ld(e, m, "model.pool.linear1.weight", (size_t)ATT * 3 * CC, &err);
-    e->p1b = ld(e, m, "model.pool.linear1.bias", ATT, &err);
-    e->p2w = ld(e, m, "model.pool.linear2.weight", (size_t)CC * ATT, &err);
-    e->p2b = ld(e, m, "model.pool.linear2.bias", CC, &err);
+    e->p1w = ld(e, m, "model.pool.linear1.weight", ATT, 3 * CC, 1, &err);
+    e->p1b = ld(e, m, "model.pool.linear1.bias", ATT, 0, 0, &err);
+    e->p2w = ld(e, m, "model.pool.linear2.weight", CC, ATT, 1, &err);
+    e->p2b = ld(e, m, "model.pool.linear2.bias", CC, 0, 0, &err);
     ld_bn(e, m, "model.bn", &e->bn, 2 * CC, &err);
-    e->linw = ld(e, m, "model.linear.weight", (size_t)ECAPA_EMB * 2 * CC, &err);
-    e->linb = ld(e, m, "model.linear.bias", ECAPA_EMB, &err);
-    e->meanvec = ld(e, m, "mean_vec", ECAPA_EMB, &err);
+    e->linw = ld(e, m, "model.linear.weight", ECAPA_EMB, 2 * CC, 0, &err);
+    e->linb = ld(e, m, "model.linear.bias", ECAPA_EMB, 0, 0, &err);
+    e->meanvec = ld(e, m, "mean_vec", ECAPA_EMB, 0, 0, &err);
     if (err || dry) { ecapa_free(e); return err; }
     *out = e;
     return 0;
@@ -182,8 +196,7 @@ static void convk(const convp *c, int dil, const float *x, int T, float *y)
                 int off = k * dil - pad;
                 int t0 = off < 0 ? -off : 0, t1 = off > 0 ? T - off : T;
                 float a = wk[k];
-                const float *xs = xi + off;
-                for (int t = t0; t < t1; t++) yo[t] += a * xs[t];
+                for (int t = t0; t < t1; t++) yo[t] += a * xi[t + off];
             }
         }
     }
@@ -247,8 +260,9 @@ int ecapa_embed(ecapa *e, const float *feats, int T, float *emb)
     if (T < ECAPA_MIN_T) return ECAPA_E_SHORT;
     size_t ST = (size_t)T;
     /* x0 80T | cat3 1536T | R 1536T | wk 64T | att 128T | row T.  R = out1 | a | cat for the blocks; after them x = R */
-    size_t need = (80 + 1536 + 1536 + 64 + 128 + 1) * ST;
-    float *ws = malloc(need * sizeof(float));
+    const size_t frame_bytes = (NMEL + 2 * CC + WD + ATT + 1) * sizeof(float);
+    if (ST > SIZE_MAX / frame_bytes) return ECAPA_E_NOMEM;
+    float *ws = malloc(ST * frame_bytes);
     if (!ws) return ECAPA_E_NOMEM;
     float *x0 = ws, *cat3 = x0 + 80 * ST, *R = cat3 + 1536 * ST, *wk = R + 1536 * ST, *att = wk + 64 * ST, *row = att + 128 * ST;
     float *out1 = R, *a = R + 512 * ST, *cat = R + 1024 * ST, *x = R;
