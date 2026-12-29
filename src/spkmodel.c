@@ -1,4 +1,5 @@
 #include "spkmodel.h"
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,19 +44,53 @@ const char *spk_strerror(int e)
 size_t spk_tensor_numel(const spk_tensor *t)
 {
     size_t n = 1;
-    for (int i = 0; i < t->ndim; i++) n *= t->dims[i];
+    for (int i = 0; i < t->ndim; i++) {
+        if (!t->dims[i] || n > SIZE_MAX / t->dims[i]) return 0;
+        n *= t->dims[i];
+    }
     return n;
 }
 
-static size_t expected_bytes(const spk_tensor *t)
+/* The file stores byte counts as u32. Also bound the decoded f32 allocation on ARM. */
+static int valid_size(const spk_tensor *t)
 {
     size_t n = spk_tensor_numel(t);
+    if (!n || n > SIZE_MAX / sizeof(float)) return 0;
     switch (t->dtype) {
-    case SPK_DT_F32: return n * 4;
-    case SPK_DT_F16: return n * 2;
-    case SPK_DT_I8:  return t->ndim ? (size_t)t->dims[0] * 4 + n : 0;
+    case SPK_DT_F32: return n * 4 == t->nbytes;
+    case SPK_DT_F16: return n * 2 == t->nbytes;
+    case SPK_DT_I8:  return t->ndim && (uint64_t)t->dims[0] * 4 + n == t->nbytes;
     }
     return 0;
+}
+
+/* Check IEEE exponent bits before doing any floating point work. With -ffast-math
+ * the compiler can assume isfinite() is always true. */
+static int valid_values(const spk_tensor *t)
+{
+    const uint8_t *p = t->data;
+    if (t->dtype == SPK_DT_F16) {
+        for (size_t i = 0; i < t->nbytes; i += 2)
+            if ((rd16(p + i) & 0x7c00u) == 0x7c00u) return 0;
+        return 1;
+    }
+    size_t rows = t->dtype == SPK_DT_I8 ? t->dims[0] : t->nbytes / 4;
+    for (size_t i = 0; i < rows; i++) {
+        if ((rd32(p + 4 * i) & 0x7f800000u) == 0x7f800000u) return 0;
+        if (t->dtype == SPK_DT_I8) {
+            /* A finite row scale can still overflow on dequantization. */
+            float scale;
+            memcpy(&scale, p + 4 * i, 4);
+            if (scale >= -FLT_MAX / 128 && scale <= FLT_MAX / 128) continue;
+            size_t cols = (t->nbytes - 4 * rows) / rows;
+            const int8_t *q = (const int8_t *)(p + 4 * rows + i * cols);
+            for (size_t j = 0; j < cols; j++) {
+                double v = (double)scale * q[j];
+                if (v < -FLT_MAX || v > FLT_MAX) return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 int spk_model_parse(spk_model *m, uint8_t *buf, size_t size, int own)
@@ -74,20 +109,21 @@ int spk_model_parse(spk_model *m, uint8_t *buf, size_t size, int own)
     if (!m->t) return SPK_E_NOMEM;
     m->n = (int)n;
     size_t p = toff;
+    uint32_t remaining = dsize;  /* bound total work scanning tensor values, even for repeated offsets */
     for (uint32_t i = 0; i < n; i++) {
         spk_tensor *t = &m->t[i];
-        if (p + 2 > doff) return SPK_E_TABLE;
+        if (doff - p < 2) return SPK_E_TABLE;
         uint16_t ln = rd16(buf + p); p += 2;
-        if (ln == 0 || ln >= sizeof(t->name) || p + ln + 2 > doff) return SPK_E_TABLE;
+        if (ln == 0 || ln >= sizeof(t->name) || doff - p < ln + 2u) return SPK_E_TABLE;
         memcpy(t->name, buf + p, ln); t->name[ln] = 0; p += ln;
         t->dtype = buf[p]; t->ndim = buf[p + 1]; p += 2;
-        if (t->ndim > SPK_MAX_DIMS || t->dtype > SPK_DT_F16 || p + 4u * t->ndim + 8 > doff) return SPK_E_TABLE;
+        if (t->ndim > SPK_MAX_DIMS || t->dtype > SPK_DT_F16 || doff - p < 4u * t->ndim + 8) return SPK_E_TABLE;
         for (int d = 0; d < t->ndim; d++) { t->dims[d] = rd32(buf + p); p += 4; }
         uint32_t off = rd32(buf + p), nb = rd32(buf + p + 4); p += 8;
-        if ((uint64_t)off + nb > dsize || (off & 15)) return SPK_E_TABLE;
+        if ((uint64_t)off + nb > dsize || (off & 15) || nb > remaining) return SPK_E_TABLE;
+        remaining -= nb;
         t->data = buf + doff + off; t->nbytes = nb;
-        if (expected_bytes(t) != nb) return SPK_E_TABLE;
-        if (t->dtype == SPK_DT_I8 && t->ndim == 0) return SPK_E_TABLE;
+        if (!valid_size(t) || !valid_values(t)) return SPK_E_TABLE;
     }
     return SPK_OK;
 }
