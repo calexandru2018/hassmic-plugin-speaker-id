@@ -52,7 +52,11 @@ talks to the Echo as always, and the voices sort themselves out. It runs on the 
    new voice in the next free place, unless they also resemble a voice it knows (then they are the same person,
    said differently, and are dropped).
 
-See [Tuning & recipes](docs/TUNING.md) for the thresholds and how to set them for your household.
+**Two modes.** The above is **automatic** mode (the default): it learns voices by itself. In **enrolled** mode it
+recognizes *only* voices you register yourself (see [Recognition mode and enrolling voices](#recognition-mode-and-enrolling-voices))
+and never learns anyone else — so the TV, guests and anyone unenrolled always stay `unknown`.
+
+See [Tuning & recipes](docs/TUNING.md) for the modes, the thresholds and how to set them for your household.
 
 ## Install
 
@@ -76,10 +80,12 @@ install and takes updates only with it.
 | `binary_sensor.<echo>_plugin_<n>_speaker_id_voice_1` | **on**: the last judged request was Voice 1. It stays on until another voice, an unknown or a too short request comes |
 | `binary_sensor.<echo>_plugin_<n>_speaker_id_voice_2` | the same for Voice 2 |
 | `binary_sensor.<echo>_plugin_<n>_speaker_id_voice_3` | the same for Voice 3 |
+| `sensor.<echo>_plugin_<n>_speaker_id_speaker` | the **name** of the last speaker (or `unknown`) as text — changes only when the speaker changes |
 | `sensor.<echo>_plugin_<n>_speaker_id_statistics` | the card's statistics row. It changes after **every** judged request, so it is also the trigger for "each time someone speaks" |
 
 | Action | |
 |---|---|
+| `esphome.<echo>_p<n>_speaker_id_enroll_1` (`_2`, `_3`) | **Enroll voice 1** (2, 3): register that slot — see [below](#recognition-mode-and-enrolling-voices) |
 | `esphome.<echo>_p<n>_speaker_id_forget_1` (`_2`, `_3`) | **Forget voice 1** (2, 3): frees that place |
 | `esphome.<echo>_p<n>_speaker_id_reset` | **Forget all voices**: all voices, the unknown ones and the counters |
 
@@ -106,6 +112,32 @@ Forget all voices [Run]
 - **unknown kept**: unknown requests waiting to become a new voice.
 - **last**: the last request, its likeness with the voice it was given (or the nearest one), and how long the Echo
   worked on it.
+
+## Recognition mode and enrolling voices
+
+The **Recognition mode** setting has two values:
+
+- **Automatic** (default) — learns voices by itself from ordinary requests, as above. No setup.
+- **Enrolled** — recognizes *only* voices you register, and never learns from ordinary requests, so the TV, guests
+  and anyone unenrolled always read as `unknown`. The mode to pick when you want just the people of the house
+  recognized and nothing else.
+
+**To enrol a voice** (works in either mode — an enrolled voice is never changed by ordinary requests):
+
+1. Press **Enroll voice 1** (the `enroll_1` action, on the card or from Home Assistant). The statistics row shows
+   `Enrolling Voice 1: 0/3`.
+2. Talk to the Echo **three times** with ordinary complete requests ("Alexa, what's the weather?") — no special
+   phrase. Each accepted one moves it to `1/3`, `2/3`, `3/3`.
+3. On the third it checks the three sound like one person, are distinct from your other enrolled voices, and are
+   clear enough, then saves: `Voice 1 enrolled (3/3)`.
+
+Press **Enroll voice 1** again to cancel; it also cancels itself after **2 minutes**, on a restart, or if the model
+changes. A muted, too-short, clipped, incomplete, or too-similar request is rejected with the reason on the card —
+just try again. Nothing is saved until the third request succeeds, so a cancel or a failure leaves any previous
+voice in that slot untouched. No audio is kept — only the voice print.
+
+See [Recognition modes & enrolling](docs/TUNING.md#recognition-modes) for every rejection reason and the thresholds
+that govern it.
 
 ## Automations
 
