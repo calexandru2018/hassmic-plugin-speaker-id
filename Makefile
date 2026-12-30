@@ -65,13 +65,14 @@ key:
 	@mkdir -p secrets keys
 	python3 sdk/plugcheck.py keygen secrets/author.key keys/author.pub
 
-CHECK_SRC := tests/correctness.c src/ecapa.c src/spkmodel.c
+# main_logic.c includes main.c to reach its static helpers. Track it without linking it twice.
+CHECK_SRC := tests/correctness.c tests/main_logic.c src/ecapa.c src/spkmodel.c src/fbank.c
 
-build/correctness-host: $(CHECK_SRC) $(HDR)
+build/correctness-host: $(CHECK_SRC) src/main.c $(HDR)
 	@mkdir -p build
 	$(HOST_CC) $(CFLAGS) $(CHECK_SRC) -lm -o $@
 
-build/correctness: $(CHECK_SRC) $(HDR)
+build/correctness: $(CHECK_SRC) src/main.c $(HDR)
 	@mkdir -p build
 	$(if $(PLUGIN_CC),,$(error no musl toolchain: install zig, or set PLUGIN_CC))
 	$(PLUGIN_CC) $(CFLAGS) $(CHECK_SRC) -lm -o $@

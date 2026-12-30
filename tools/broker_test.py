@@ -15,6 +15,8 @@ FILES, FILE_OPEN = 20, 21
 STORE_GET, STORE_VALUE, STORE_PUT, STORE_DEL = 40, 41, 42, 43
 ENTITY_STATE, EVENT, ACTION = 90, 91, 93
 REQ_START, REQ_END = 110, 111
+REQEND_HA, REQEND_MUTED = 1, 7
+PING, PONG = 6, 7
 
 def s(t): b = t if isinstance(t, bytes) else t.encode(); return struct.pack("<H", len(b)) + b
 def msg(kind, mid, body=b""): return struct.pack("<HHI", kind, 0, mid) + body
@@ -130,11 +132,11 @@ class Plugin:
     def action(self, act):
         self.b.send(msg(ACTION, 0, s(act) + bytes([2]) + s("") + struct.pack("<H", 0))); self.settle(0.3)
 
-    def request(self, pcm, run, timeout):
+    def request(self, pcm, run, timeout, *, end=REQEND_HA, dropped=0, leadin=0):
         x, y = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.b.sendmsg([msg(REQ_START, 0, struct.pack("<IBB", run, 1, 0) + s("Alexa"))],
                        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [y.fileno()]))]); y.close()
-        audio = np.concatenate([np.zeros(12800, np.int16), pcm.astype(np.int16)])
+        audio = np.concatenate([np.full(12800, leadin, np.int16), pcm.astype(np.int16)])
         x.setblocking(False)                  # a plugin that waits for an answer (a storage write) reads no audio meanwhile
         for off in range(0, len(audio), 2048):
             pkt = struct.pack("<II", run, off) + audio[off:off + 2048].tobytes()
@@ -144,7 +146,12 @@ class Plugin:
             self.settle(0)
         x.close()
         n0 = self.count()
-        self.b.send(msg(REQ_END, 0, struct.pack("<IBII", run, 1, len(audio), 0)))
+        self.b.send(msg(REQ_END, 0, struct.pack("<IBII", run, end, len(audio), dropped)))
+        if end == REQEND_MUTED or dropped:
+            # No result is expected. Synchronize on the next control message.
+            self.b.send(msg(PING, run))
+            self.wait(lambda k, b: k == PONG, timeout, "PONG after unjudged request")
+            return self.voice()
         self.wait(lambda k, b: self.count() > n0, timeout, f"result of run {run}")
         self.settle(0.05)
         return self.voice()
@@ -169,7 +176,19 @@ def req(p, f):
 store = {}
 p = Plugin(store)
 p.wait(lambda k, b: p.states.get("statistics", "").startswith("0 requests"), 120 if a.qemu else 20, "model loaded")
-say(True, f"started: '{p.states['statistics']}'")
+empty = "0 requests · 0 known · 0 unknown · 0 too short | Anna free · Ben free · Carl free"
+say(p.states["statistics"] == empty, f"started: '{p.states['statistics']}'")
+if not a.quick:
+    signal = np.tile(np.array([300, -300], np.int16), 8000)
+    p.request(signal, run, per, end=REQEND_MUTED); run += 1
+    say(p.states["statistics"] == empty and p.voice() == 0, "muted audio is not judged")
+    p.request(signal, run, per, dropped=37); run += 1
+    say(p.states["statistics"] == empty + " | last request incomplete (37 samples missed): not judged"
+        and p.voice() == 0 and not store, "dropped audio is not judged or saved")
+    p.request(signal[:6400], run, per, leadin=300); run += 1
+    say(p.states["statistics"].startswith("1 requests · 0 known · 0 unknown · 1 too short |")
+        and p.states["statistics"].endswith("last request too short (0.4 s)"),
+        "nonzero 800 ms lead-in discarded before duration check")
 for slot, (spkr, name) in enumerate([(A, "Anna"), (B, "Ben"), (C, "Carl")], 1):
     got = [req(p, f) for f in by[spkr][:3]]
     say(got[:2] == [0, 0] and got[2] == slot, f"{name}: first two unknown, the third makes Voice {slot}: {got}")
@@ -198,7 +217,7 @@ if not a.quick:
     say(got == [0, 0, 2], f"the fourth voice takes the free place after three requests of its own: {got}")
 
 v = p.request((np.random.default_rng(1).standard_normal(16000) * 3).astype(np.int16), run, per); run += 1
-say(v == 0 and "too short" in p.states["statistics"], f"silence: all off, '{p.states['statistics']}'")
+say(v == 0 and "last request too short" in p.states["statistics"], f"silence: all off, '{p.states['statistics']}'")
 probe = by[A][-1]
 v0 = req(p, probe)
 stats0 = p.states["statistics"].split(" | last")[0]
@@ -269,6 +288,68 @@ v = req(p, by[B][3])
 say(v == 1, f"a request of that voice -> Voice {v}")
 rc = p.stop(); say(rc == 0, f"STOP: exit {rc}")
 say(store3["voices"][:4] == struct.pack("<I", 0x33565053), "saved again in the new form (SPV3) at STOP")
+if not a.quick:
+    # V3 saved from a live session. Ensure the fixture actually contains both
+    # profiles and pending unknowns before checking the model binding.
+    def loaded_plugin(values):
+        plugin = Plugin(values)
+        plugin.wait(lambda k, b: plugin.count() >= 0, 120 if a.qemu else 20, "model and storage")
+        return plugin
+
+    def change_word(data, offset, value):
+        return data[:offset] + struct.pack("<I", value) + data[offset + 4:]
+
+    live = store["voices"]
+    assert any(profiles(live)) and struct.unpack_from("<I", live, 20)[0] > 0
+    mismatch = {"voices": change_word(live, 8, 1 if crc != 1 else 2)}
+    p = loaded_plugin(mismatch)
+    saved = mismatch["voices"]
+    say("Anna free · Ben free · Carl free" in p.states["statistics"]
+        and not any(profiles(saved)) and struct.unpack_from("<4I", saved, 8) == (crc, 3, 8, 0),
+        "different model CRC clears saved profiles and unknown pool and binds the new CRC")
+    say(p.stop() == 0, "STOP after model mismatch")
+
+    reset_store = {"voices": live}
+    p = loaded_plugin(reset_store)
+    p.action("reset")
+    say("press Forget all again" in p.states["statistics"] and reset_store["voices"] == live,
+        "first reset press preserves storage")
+    p.action("reset")
+    say(p.states["statistics"] == empty + " | all voices forgotten"
+        and not any(profiles(reset_store["voices"])) and p.voice() == 0, "confirmed reset clears profiles and counts")
+    p.action("forget_1")
+    say(p.states["statistics"] == empty + " | Anna is free already", "already-free action")
+    say(p.stop() == 0, "STOP after reset")
+    p = loaded_plugin(reset_store)
+    say(p.states["statistics"] == empty, "reset persisted across restart")
+    say(p.stop() == 0, "STOP after restart")
+
+    # Compare against a fresh startup, including the statistics and every slot.
+    # A two-entry legacy record has one complete entry and a truncated second.
+    entry = v1[16:]
+    second = bytes([5]) + b"user2" + entry[6:]
+    partial = change_word(v1, 12, 2) + second[:-1]
+    cases = [
+        ("v2 short", "voices", v2[:-1]),
+        ("v2 trailing data", "voices", v2 + b"x"),
+        ("v2 wrong NV", "voices", change_word(v2, 12, 4)),
+        ("v3 short", "voices", live[:-1]),
+        ("v3 trailing data", "voices", live + b"x"),
+        ("v3 wrong magic", "voices", change_word(live, 0, 0)),
+        ("v3 wrong NV", "voices", change_word(live, 12, 2)),
+        ("v3 wrong NEX", "voices", change_word(live, 16, 7)),
+        ("v3 invalid pool count", "voices", change_word(live, 20, 9)),
+        ("v1 truncated second entry", "profiles", partial),
+        ("v3 slot sample count exceeds NEX", "voices", change_word(live, 44 + 8, 9)),
+    ]
+    for label, key, blob in cases:
+        values = {key: blob}
+        p = loaded_plugin(values)
+        actual = p.states["statistics"]
+        rc = p.stop()
+        say(rc == 0 and actual == empty and p.voice() == 0,
+            f"{label} starts empty (exit {rc}, keys {sorted(values)}, state '{actual}')")
+
 print("plugin log:"); [print("   ", l) for l in p.log[-6:]]
 print("-> OK" if ok_all else "-> FAIL", f"({time.time() - t0:.0f} s)")
 sys.exit(0 if ok_all else 1)
