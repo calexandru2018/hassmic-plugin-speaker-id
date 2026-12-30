@@ -1,6 +1,6 @@
 { "id": "speaker-id", "name": "Speaker ID", "version": 5, "version_name": "0.4.0",
   "requires": {"core": 1, "files": 1, "storage": 1, "request.audio": 1, "ha.entities": 1, "ha.actions": 1},
-  "author": "bebo-creator", "source": "https://github.com/bebo-creator/hassmic-plugin-speaker-id", "license": "Apache-2.0",
+  "author": "calexandru2018", "source": "https://github.com/calexandru2018/hassmic-plugin-speaker-id", "license": "Apache-2.0",
   "description": "Tells which of up to 3 voices spoke to this Echo, learning automatically or using only enrolled voices. Home Assistant gets the speaker name and three voice sensors. The audio is not kept and never leaves the Echo.",
   "models": ["*"], "memory_mb": 48, "threads": 1,
   "capabilities": {
@@ -24,7 +24,7 @@
       "help": "The speaker model, a .spk file (ECAPA-TDNN 512 from WeSpeaker, trained on VoxCeleb, Apache-2.0). Pick it below or upload it.",
       "item": { "by": "stem", "files": [ { "suffix": ".spk", "max_kb": 16384, "as": "model.spk" } ] },
       "max_items": 1,
-      "catalog": { "label": "Models", "base": "https://raw.githubusercontent.com/bebo-creator/hassmic-plugin-speaker-id/main/models/",
+      "catalog": { "label": "Models", "base": "https://raw.githubusercontent.com/calexandru2018/hassmic-plugin-speaker-id/main/models/",
                    "items": [ { "id": "ecapa512_fp16", "title": "ECAPA-TDNN 512 (fp16, 12.5 MB)" } ] } },
     { "name": "mode", "label": "Recognition mode", "type": "select", "options": ["automatic", "enrolled"], "default": "automatic",
       "help": "Automatic learns new voices. Enrolled recognizes only voices added with Enroll. Press Enroll again to cancel." },
