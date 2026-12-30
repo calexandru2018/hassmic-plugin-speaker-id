@@ -1,4 +1,4 @@
-/* speaker-id 0.4: who is speaking to this Echo, with no recordings of voices.  A hassmic plugin (sdk/PROTOCOL.md).
+/* speaker-id: who is speaking to this Echo, with no recordings of voices.  A hassmic plugin (sdk/PROTOCOL.md).
  *
  * The copy of each request (request.audio) -> without the 800 ms lead-in -> silence cut off -> fbank -> ECAPA-TDNN ->
  * cosine likeness ("likeness", 0..100: not a probability) with up to 8 samples of each of the 3 voices; the likeness
@@ -8,8 +8,10 @@
  * close to another voice: Unknown, and nothing else.  Below the threshold: Unknown, and the request goes to a list of
  * up to 8 unknown ones; 3 unknown ones that are alike become a new voice (its first samples), if there is a free
  * place and they resemble no learned voice above the threshold.  A request with parts dropped is not judged.
+ * In enrolled mode only explicitly enrolled slots participate. Enrollment stages three prints in RAM and
+ * commits them together after validation. Normal requests cannot adapt a manually enrolled profile.
  * The audio is not kept and never leaves the Echo; storage holds only the voice prints (int8), written at most once
- * a minute (Forget: at once; on stop: a last save). */
+ * a minute (Forget and enrollment: at once; on stop: a last save). */
 #include "hassmic_plugin.h"
 #include "fbank.h"
 #include "ecapa.h"
@@ -35,6 +37,10 @@
 #define MIN_SPEECH    SR                    /* under 1 s of speech: not judged */
 #define STORE_KEY     "voices"
 #define OLD_KEY       "profiles"            /* 0.1.0: learned profiles by name */
+#define V4_MAGIC      0x34565053u           /* SPV4: V3 with a per-slot flag */
+#define ENROLLED      1u
+#define CAPTURES      3
+#define ENROLL_MS     120000.0
 #define V3_MAGIC      0x33565053u           /* "SPV3": samples */
 #define V2_MAGIC      0x32565053u           /* "SPV2": one center each (0.2, 0.3) */
 #define V1_MAGIC      0x50504b53u
@@ -48,7 +54,7 @@
 #define QBYTES        (4 + ECAPA_EMB)       /* one voice print in storage: scale (float) + int8 */
 
 struct voice {
-    uint32_t learned, heard;                /* learned == 0: a free place */
+    uint32_t learned, heard, flags;                /* learned == 0: a free place */
     int nex;                                /* samples */
     float ex[NEX][ECAPA_EMB];               /* normalised */
     uint32_t age[NEX];                      /* when added/refreshed (the learning counter): the smallest is the oldest */
@@ -57,7 +63,13 @@ struct voice {
 static struct {
     /* settings */
     char vname[NV][NAME_BYTES + 1];
-    int threshold, learn_thr, max_sec;
+    int threshold, learn_thr, max_sec, enrolled_only;
+    struct {
+        int slot, count;                    /* 1..NV, zero when disarmed */
+        double deadline;
+        uint32_t runs[CAPTURES];
+        float ex[CAPTURES][ECAPA_EMB];
+    } enroll;
     char unknown[NAME_BYTES + 1];
     /* model */
     char model_item[41];
@@ -70,7 +82,8 @@ static struct {
     uint32_t store_crc;
     int last;                               /* the last speaker: 0..2, -1 unknown or nobody yet */
     /* request */
-    uint32_t run; int active; int len;
+    uint32_t run, next_offset;
+    int active, len, capturing, gap, clipped;
     int16_t buf[BUF_SAMPLES];
     /* lifecycle */
     int ready, need_load, need_states;
@@ -119,7 +132,7 @@ static int likeness(double s) { return (int)lround(s * 100.0); }
 static double voice_score(int i, const float *e)
 {
     const struct voice *v = &S.v[i];
-    if (!v->learned || !v->nex) return -2;
+    if (!v->learned || !v->nex || (S.enrolled_only && !(v->flags & ENROLLED))) return -2;
     double b1 = -2, b2 = -2;
     for (int k = 0; k < v->nex; k++) {
         double s = dot(v->ex[k], e);
@@ -178,14 +191,21 @@ static void publish(void)
         if (S.n_total)
             add(st, sizeof st, " | last: %s, likeness %d, %.1f s", S.last >= 0 ? S.vname[S.last] : S.unknown, S.last_conf, S.last_ms / 1000.0);
     }
-    if (S.note[0]) add(st, sizeof st, " | %s", S.note);
+    if (S.enroll.slot) {
+        snprintf(st, sizeof st, "Enrolling Voice %d: %d/%d | %s", S.enroll.slot, S.enroll.count, CAPTURES,
+                 S.note[0] ? S.note : "speak a complete request");
+    } else if (S.note[0]) {
+        utf8_cut(st, 255 - strlen(S.note) - 3);
+        add(st, sizeof st, " | %s", S.note);
+    }
     utf8_cut(st, 255);
     put("statistics", st);
+    put("speaker", S.last >= 0 ? S.vname[S.last] : "unknown");
     char name[16];
     for (int i = 0; i < NV; i++) { snprintf(name, sizeof name, "voice_%d", i + 1); put(name, S.last == i ? "on" : "off"); }
 }
 
-/* ---------- storage: V3, the voice prints as scale + int8 ---------- */
+/* ---------- storage: V4, the voice prints as scale + int8 ---------- */
 
 static void q_put(uint8_t *p, const float *e)
 {
@@ -195,29 +215,36 @@ static void q_put(uint8_t *p, const float *e)
     for (int i = 0; i < ECAPA_EMB; i++) p[4 + i] = (uint8_t)(int8_t)(m > 0 ? lrintf(e[i] / m * 127.0f) : 0);
 }
 
-static void q_get(const uint8_t *p, float *e)
+static int q_get(const uint8_t *p, float *e)
 {
+    uint32_t bits; memcpy(&bits, p, sizeof bits);
+    if (bits > 0x3f800001u) return 0; /* invalid normalized scale, including NaN/Inf under fast-math */
     float m; memcpy(&m, p, 4);
     for (int i = 0; i < ECAPA_EMB; i++) e[i] = (int8_t)p[4 + i] * m / 127.0f;
     normalize(e);
+    return 1;
 }
 
 #define V3_HEAD   44                        /* 11 x uint32 */
-#define V3_VOICE  (16 + NEX * (4 + QBYTES)) /* learned, heard, nex, (reserved); per sample: age + voice print */
+#define V3_VOICE  (16 + NEX * (4 + QBYTES)) /* learned, heard, nex, flags (reserved in V3); per sample: age + voice print */
 #define V3_MAX    (V3_HEAD + NV * V3_VOICE + POOL * QBYTES)
 #define LOAD_MAX  16384
 _Static_assert(V3_MAX <= LOAD_MAX, "the V3 record must fit the read buffer");
 _Static_assert(36 + NV * (8 + 4 * ECAPA_EMB) + POOL * 4 * ECAPA_EMB <= LOAD_MAX, "a V2 record must fit the read buffer");
 
-static void save(void)
+_Static_assert(V3_MAX == 6460, "V4 must fit the original V3 layout");
+int store_confirmed(const char *key, const void *data, size_t len, int *why);
+
+/* Serialize a proposed replacement without exposing it through S.v. */
+static int write_record(int slot, const struct voice *candidate, uint32_t tick)
 {
     static uint8_t b[V3_MAX];
-    uint32_t h[11] = { V3_MAGIC, 3, S.model_crc, NV, NEX, (uint32_t)S.npool, S.n_total, S.n_known, S.n_unknown, S.n_short, S.tick };
+    uint32_t h[11] = { V4_MAGIC, 4, S.model_crc, NV, NEX, (uint32_t)S.npool, S.n_total, S.n_known, S.n_unknown, S.n_short, tick };
     memcpy(b, h, V3_HEAD);
     size_t p = V3_HEAD;
     for (int i = 0; i < NV; i++) {
-        const struct voice *v = &S.v[i];
-        uint32_t vh[4] = { v->learned, v->heard, (uint32_t)v->nex, 0 };
+        const struct voice *v = i == slot ? candidate : &S.v[i];
+        uint32_t vh[4] = { v->learned, v->heard, (uint32_t)v->nex, v->flags };
         memcpy(b + p, vh, 16); p += 16;
         for (int k = 0; k < NEX; k++) {
             if (k < v->nex) { memcpy(b + p, &v->age[k], 4); q_put(b + p + 4, v->ex[k]); }
@@ -227,9 +254,17 @@ static void save(void)
     }
     for (int k = 0; k < S.npool; k++) { q_put(b + p, S.pool[k]); p += QBYTES; }
     int why = 0;
+    int r = candidate ? store_confirmed(STORE_KEY, b, p, &why) : hm_store_put(STORE_KEY, b, p, &why);
+    if (candidate) memset(b, 0, sizeof b);
+    if (r < 0) { hm_log("voices not saved (error %d)", why); return 0; }
     S.store_crc = S.model_crc;
     S.dirty = 0; S.saved_ms = now_ms();
-    if (hm_store_put(STORE_KEY, b, p, &why) < 0) { S.dirty = 1; hm_log("voices not saved (error %d)", why); }
+    return 1;
+}
+
+static void save(void)
+{
+    if (!write_record(-1, NULL, S.tick)) { S.dirty = 1; S.saved_ms = now_ms(); }
 }
 
 /* deferred save: in tick, at most once a minute */
@@ -292,12 +327,13 @@ static int load_v2(const uint8_t *b, size_t len)
     return 1;
 }
 
-static int load_v3(const uint8_t *b, size_t len)
+static int load_samples(const uint8_t *b, size_t len)
 {
     uint32_t h[11];
     if (len < V3_HEAD) return 0;
     memcpy(h, b, V3_HEAD);
-    if (h[0] != V3_MAGIC || h[1] != 3 || h[3] != NV || h[4] != NEX || h[5] > POOL) return 0;
+    int legacy = h[0] == V3_MAGIC && h[1] == 3;
+    if ((!legacy && (h[0] != V4_MAGIC || h[1] != 4)) || h[3] != NV || h[4] != NEX || h[5] > POOL) return 0;
     if (len != V3_HEAD + NV * V3_VOICE + h[5] * QBYTES) return 0;
     S.n_total = h[6]; S.n_known = h[7]; S.n_unknown = h[8]; S.n_short = h[9]; S.tick = h[10];
     size_t p = V3_HEAD;
@@ -306,16 +342,27 @@ static int load_v3(const uint8_t *b, size_t len)
         uint32_t vh[4]; memcpy(vh, b + p, 16); p += 16;
         memset(v, 0, sizeof *v);
         if (vh[2] > NEX) return 0;          /* a slot claiming more samples than exist: reject the record */
+        if (!legacy) {
+            if ((vh[3] & ~ENROLLED) || (!!vh[0] != !!vh[2]) || (vh[3] && vh[2] < CAPTURES)) return 0;
+            v->flags = vh[3];
+        }
         v->learned = vh[0]; v->heard = vh[1]; v->nex = (int)vh[2];
         for (int k = 0; k < NEX; k++) {
-            if (k < v->nex) { memcpy(&v->age[k], b + p, 4); q_get(b + p + 4, v->ex[k]); }
+            if (k < v->nex) {
+                memcpy(&v->age[k], b + p, 4);
+                if (!q_get(b + p + 4, v->ex[k])) return 0;
+                if (v->flags && dot(v->ex[k], v->ex[k]) < 0.99) return 0;
+            }
             p += 4 + QBYTES;
         }
         if (!v->nex) v->learned = 0;
     }
     S.npool = (int)h[5];
-    for (int k = 0; k < S.npool; k++) { q_get(b + p, S.pool[k]); p += QBYTES; }
+    for (int k = 0; k < S.npool; k++, p += QBYTES)
+        if (!q_get(b + p, S.pool[k])) return 0;
     S.store_crc = h[2];
+    S.model_crc = S.store_crc;
+    if (legacy) mark();
     return 1;
 }
 
@@ -331,13 +378,41 @@ static void load(void)
     }
     if (r != 0) return;
     if (len > sizeof b) goto bad;                                    /* a larger record: not ours */
-    if (load_v3(b, len)) return;
+    if (load_samples(b, len)) return;
     if (load_v2(b, len)) { S.model_crc = S.store_crc; mark(); return; }
 bad:
     /* a rejected record may have copied header counters/tick before failing: clear everything, not just voices */
     memset(S.v, 0, sizeof S.v); S.npool = 0; S.store_crc = 0; S.tick = 0;
     S.n_total = S.n_known = S.n_unknown = S.n_short = 0;
     hm_log("stored voices unreadable: starting without them");
+}
+
+static void clear_request(void)
+{
+    memset(S.buf, 0, sizeof S.buf);
+    S.active = S.capturing = S.len = 0;
+}
+
+static void disarm(const char *message)
+{
+    if (S.capturing) clear_request();
+    memset(&S.enroll, 0, sizeof S.enroll);
+    snprintf(S.note, sizeof S.note, "%s", message);
+}
+
+static int expire(void)
+{
+    if (!S.enroll.slot || now_ms() < S.enroll.deadline) return 0;
+    disarm("enrollment expired");
+    publish();
+    return 1;
+}
+
+static void clear_pool(void)
+{
+    if (S.npool) mark();
+    memset(S.pool, 0, sizeof S.pool);
+    S.npool = 0;
 }
 
 /* ---------- model ---------- */
@@ -359,6 +434,9 @@ static int open_model(const char *item, spk_model *m, char *why, size_t nwhy)
 
 static void load_model(void)
 {
+    disarm("");
+    clear_request();
+    S.last = -1;
     S.need_load = 0;
     if (S.eng) { ecapa_free(S.eng); S.eng = NULL; }
     S.model_err[0] = 0;
@@ -376,8 +454,9 @@ static void load_model(void)
         snprintf(S.model_err, sizeof S.model_err, "model: cannot load it (%s)", r == ECAPA_E_NOMEM ? "no memory" : "bad");
         hm_log("%s", S.model_err); S.eng = NULL; publish(); return;
     }
+    uint32_t prior = S.store_crc ? S.store_crc : S.model_crc;
     S.model_crc = crc;
-    if (S.store_crc && S.store_crc != crc && (used_voices() || S.npool)) {
+    if (prior != crc && (used_voices() || S.npool)) {
         hm_log("the voices were learned with another model: they are forgotten");
         memset(S.v, 0, sizeof S.v); S.npool = 0; S.last = -1; save();
     }
@@ -405,6 +484,7 @@ static int on_file_check(void *ctx, const char *list, const char *item, struct h
 static void on_config(void *ctx, const struct hm_setting *s, int n)
 {
     (void)ctx;
+    int enrolled_only = 0;
     S.threshold = 50; S.learn_thr = 60; S.max_sec = 4;
     for (int i = 0; i < NV; i++) snprintf(S.vname[i], sizeof S.vname[i], "Voice %d", i + 1);
     snprintf(S.unknown, sizeof S.unknown, "unknown");
@@ -415,6 +495,7 @@ static void on_config(void *ctx, const struct hm_setting *s, int n)
             char t[256]; snprintf(t, sizeof t, "%s", v); trim(t);
             if (*t && strlen(t) <= NAME_BYTES) memcpy(S.vname[vn - 1], t, strlen(t) + 1);
         }
+        else if (!strcmp(k, "mode")) enrolled_only = !strcmp(v, "enrolled");
         else if (!strcmp(k, "threshold") && *v) S.threshold = clampi(atoi(v), 20, 95);
         else if (!strcmp(k, "learn_threshold") && *v) S.learn_thr = clampi(atoi(v), 40, 95);
         else if (!strcmp(k, "max_seconds") && *v) S.max_sec = clampi(atoi(v), 2, 10);
@@ -422,6 +503,13 @@ static void on_config(void *ctx, const struct hm_setting *s, int n)
             char t[256]; snprintf(t, sizeof t, "%s", v); trim(t);
             if (*t && strlen(t) <= NAME_BYTES) memcpy(S.unknown, t, strlen(t) + 1);
         }
+    }
+    if (S.enrolled_only != enrolled_only) {
+        S.enrolled_only = enrolled_only;
+        clear_pool();
+        clear_request();
+        disarm("");
+        S.last = -1;
     }
     if (S.ready) publish();
 }
@@ -432,7 +520,12 @@ static void on_files(void *ctx, const char *list, const struct hm_item *items, i
     if (strcmp(list, MODEL_LIST)) return;
     char id[41] = "";
     if (n > 0) snprintf(id, sizeof id, "%s", items[0].id);
-    if (strcmp(id, S.model_item) || !S.eng) { snprintf(S.model_item, sizeof S.model_item, "%s", id); S.need_load = 1; }
+    if (strcmp(id, S.model_item) || !S.eng) {
+        clear_request();
+        disarm("");
+        snprintf(S.model_item, sizeof S.model_item, "%s", id);
+        S.need_load = 1;
+    }
 }
 
 static void on_ready(void *ctx)
@@ -441,6 +534,7 @@ static void on_ready(void *ctx)
     fbank_init(&S.fb);
     S.last = -1;
     load();
+    if (S.enrolled_only) clear_pool();
     S.saved_ms = now_ms() - SAVE_MS;
     S.ready = 1; S.need_states = 1;
 }
@@ -448,6 +542,7 @@ static void on_ready(void *ctx)
 static void on_tick(void *ctx)
 {
     (void)ctx;
+    expire();
     if (S.need_states) { S.need_states = 0; publish(); }
     if (S.need_load) load_model();
     if (S.pend && now_ms() - S.pend_ms > CONFIRM_MS) { S.pend = 0; S.note[0] = 0; publish(); }
@@ -457,6 +552,8 @@ static void on_tick(void *ctx)
 static void on_stop(void *ctx)
 {
     (void)ctx;
+    clear_request();
+    disarm("");
     if (S.dirty) save();                                             /* after STOP: now or never */
     if (S.eng) { ecapa_free(S.eng); S.eng = NULL; }
 }
@@ -466,19 +563,28 @@ static void on_stop(void *ctx)
 static void on_request_start(void *ctx, uint32_t run, int source, int slot, const char *phrase)
 {
     (void)ctx; (void)source; (void)slot; (void)phrase;
-    S.run = run; S.active = S.eng != NULL; S.len = 0;
-    if (S.active) memset(S.buf, 0, sizeof S.buf);
+    expire();
+    clear_request();
+    S.run = run; S.active = S.eng != NULL && !S.need_load;
+    S.capturing = S.active && S.enroll.slot;
+    S.next_offset = 0;
+    S.gap = S.clipped = 0;
 }
 
 static void on_request_audio(void *ctx, uint32_t run, uint32_t offset, const int16_t *pcm, int n)
 {
     (void)ctx;
     if (!S.active || run != S.run) return;
+    if (S.capturing) {
+        if (offset != S.next_offset || offset > UINT32_MAX - (uint32_t)n) S.gap = 1;
+        S.next_offset = offset + (uint32_t)n;
+    }
     for (int i = 0; i < n; i++) {
         uint32_t at = offset + (uint32_t)i;
         if (at < LEADIN) continue;
         uint32_t p = at - LEADIN;
         if (p >= BUF_SAMPLES) break;
+        if (S.capturing && (pcm[i] == INT16_MAX || pcm[i] == INT16_MIN)) S.clipped = 1;
         S.buf[p] = pcm[i];
         if ((int)p + 1 > S.len) S.len = (int)p + 1;
     }
@@ -584,11 +690,80 @@ static void report(int who, double conf, double speech_s, double ms, int is_shor
     publish();
 }
 
-static void on_request_end(void *ctx, uint32_t run, int why, uint32_t samples, uint32_t dropped)
+/* Recheck all staged samples against the current settings. Each must match
+ * the other two without counting itself, with the normal attribution margin.
+ * The automatic refresh cutoff (DUP_SIM) would make high thresholds impossible
+ * here. Reject repeated run IDs and effectively identical prints separately. */
+static const char *validate_capture(int count)
 {
-    (void)ctx; (void)samples;
-    if (!S.active || run != S.run) return;
-    S.active = 0;
+    for (int i = 0; i < count; i++) {
+        const float *e = S.enroll.ex[i];
+        double sum = 0, other = -2;
+        for (int j = 0; j < count; j++) if (i != j) {
+            double sim = dot(e, S.enroll.ex[j]);
+            if (S.enroll.runs[i] == S.enroll.runs[j] || sim >= 0.9999) return "duplicate request";
+            if (sim < NEW_SIM) return "inconsistent voice";
+            sum += sim;
+        }
+        for (int j = 0; j < NV; j++) {
+            if (j + 1 == S.enroll.slot || !(S.v[j].flags & ENROLLED)) continue;
+            double score = voice_score(j, e);
+            if (score > other) other = score;
+        }
+        if (likeness(other) >= S.threshold) return "matches another enrolled voice";
+        double prior = voice_score(S.enroll.slot - 1, e);
+        if (likeness(prior) >= S.threshold && prior - other < MARGIN) return "ambiguous voice";
+        if (count == CAPTURES) {
+            double score = sum / (CAPTURES - 1);
+            if (likeness(score) < S.threshold || likeness(score) < S.learn_thr) return "below enrollment threshold";
+            if (score - other < MARGIN) return "ambiguous voice";
+        }
+    }
+    return NULL;
+}
+
+static void capture(const float *e)
+{
+    if (expire()) return;
+    int n = S.enroll.count;
+    memcpy(S.enroll.ex[n], e, sizeof S.enroll.ex[n]);
+    S.enroll.runs[n] = S.run;
+    const char *reason = validate_capture(n + 1);
+    if (reason) {
+        memset(S.enroll.ex[n], 0, sizeof S.enroll.ex[n]);
+        S.enroll.runs[n] = 0;
+        snprintf(S.note, sizeof S.note, "%s", reason);
+    } else if (++S.enroll.count == CAPTURES) {
+        int slot = S.enroll.slot - 1;
+        struct voice v = { .learned = CAPTURES, .nex = CAPTURES, .flags = ENROLLED };
+        uint32_t tick = S.tick;
+        memcpy(v.ex, S.enroll.ex, sizeof S.enroll.ex);
+        for (int i = 0; i < CAPTURES; i++) v.age[i] = ++tick;
+        if (write_record(slot, &v, tick)) {
+            S.v[slot] = v;
+            S.tick = tick;
+            disarm("");
+            snprintf(S.note, sizeof S.note, "Voice %d enrolled (3/3)", slot + 1);
+        } else disarm("enrollment not saved");
+    }
+    publish();
+}
+
+static void finish_request(int why, uint32_t samples, uint32_t dropped)
+{
+    if (S.capturing) {
+        if (expire()) return;
+        const char *reason = NULL;
+        if (why == HM_REQEND_MUTED) reason = "muted";
+        else if (why != HM_REQEND_HA && why != HM_REQEND_HEARD_HERE) reason = "incomplete request";
+        else if (dropped || S.gap || samples != S.next_offset) reason = "missing audio";
+        else if (S.clipped || samples > LEADIN + BUF_SAMPLES) reason = "clipped audio";
+        if (reason) {
+            snprintf(S.note, sizeof S.note, "%s", reason);
+            publish();
+            return;
+        }
+    }
     if (why == HM_REQEND_MUTED) return;               /* muted: nothing is judged */
     if (dropped) {                                    /* parts dropped: neither recognition nor learning */
         snprintf(S.note, sizeof S.note, "last request incomplete (%u samples missed): not judged", (unsigned)dropped);
@@ -600,10 +775,16 @@ static void on_request_end(void *ctx, uint32_t run, int why, uint32_t samples, u
     int b, e;
     speech_bounds(S.buf, S.len, &b, &e);
     int n = e - b;
+    if (S.capturing && n > S.max_sec * SR) {
+        snprintf(S.note, sizeof S.note, "speech exceeds length limit");
+        publish();
+        return;
+    }
     if (n > S.max_sec * SR) n = S.max_sec * SR;
     S.note[0] = 0;
     if (n < MIN_SPEECH) {
         snprintf(S.note, sizeof S.note, "last request too short (%.1f s)", n / (double)SR);
+        if (S.capturing) { publish(); return; }
         report(-1, 0, n / (double)SR, now_ms() - t0, 1);
         return;
     }
@@ -615,6 +796,7 @@ static void on_request_end(void *ctx, uint32_t run, int why, uint32_t samples, u
     free(f);
     if (r) { snprintf(S.note, sizeof S.note, "last request failed (%s)", r == ECAPA_E_NOMEM ? "no memory" : "error"); publish(); return; }
     normalize(emb);
+    if (S.capturing) { capture(emb); return; }
 
     int best = -1; double bs = -2, second = -2;
     double sim[NV];
@@ -627,10 +809,10 @@ static void on_request_end(void *ctx, uint32_t run, int why, uint32_t samples, u
     int clear = second < -1 || bs - second >= MARGIN;      /* clearly ahead of the second voice */
     if (best >= 0 && likeness(bs) >= S.threshold && clear) {
         who = best; S.v[best].heard++;
-        if (likeness(bs) >= S.learn_thr) voice_add(best, emb);
+        if (!(S.v[best].flags & ENROLLED) && likeness(bs) >= S.learn_thr) voice_add(best, emb);
     } else if (best >= 0 && likeness(bs) >= S.threshold) {
         /* above the threshold, but nearly as close to another voice: Unknown, no learning, not kept for a new voice */
-    } else {
+    } else if (!S.enrolled_only) {
         pool_add(emb);
         int slot = free_slot();
         if (slot >= 0 && try_new_voice(slot)) { who = slot; conf = voice_score(slot, emb); snprintf(S.note, sizeof S.note, "a new voice: %s", S.vname[slot]); }
@@ -646,15 +828,40 @@ static void on_request_end(void *ctx, uint32_t run, int why, uint32_t samples, u
     report(who, conf, n / (double)SR, now_ms() - t0, 0);
 }
 
-/* ---------- actions: Forget voice N and Forget all, each with a second press within 10 s ---------- */
+static void on_request_end(void *ctx, uint32_t run, int why, uint32_t samples, uint32_t dropped)
+{
+    (void)ctx;
+    if (!S.active || run != S.run) return;
+    S.active = 0;
+    finish_request(why, samples, dropped);
+    clear_request();
+}
+
+/* ---------- actions ---------- */
 
 static void on_action(void *ctx, const char *name, int from, const struct hm_arg *args, int n)
 {
     (void)ctx; (void)from; (void)args; (void)n;
     int k = 0;
+    if (!strncmp(name, "enroll_", 7) && name[7] >= '1' && name[7] <= '0' + NV && !name[8]) {
+        k = name[7] - '0';
+        expire();
+        S.pend = 0;
+        if (S.enroll.slot == k) disarm("enrollment cancelled");
+        else if (S.eng && !S.need_load) {
+            clear_request();              /* never capture a run already in progress */
+            disarm("");
+            S.last = -1;
+            S.enroll.slot = k;
+            S.enroll.deadline = now_ms() + ENROLL_MS;
+        }
+        publish();
+        return;
+    }
     if (!strcmp(name, "reset")) k = 4;
     else if (sscanf(name, "forget_%d", &k) != 1 || k < 1 || k > NV) k = 0;
     if (!k) return;
+    if (S.enroll.slot) disarm("");
     double t = now_ms();
     if (k <= NV && !S.v[k - 1].learned) { S.pend = 0; snprintf(S.note, sizeof S.note, "%s is free already", S.vname[k - 1]); }
     else if (S.pend == k && t - S.pend_ms <= CONFIRM_MS) {

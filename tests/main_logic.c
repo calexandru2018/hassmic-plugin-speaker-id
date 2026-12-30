@@ -29,7 +29,8 @@ typedef float vector[ECAPA_EMB];
 static uint8_t record[LOAD_MAX + 1];
 static size_t length;
 static int writes, fail_write, updates;
-static char stats[256];
+static char stats[256], speaker[256];
+static int test_axis, embed_delay;
 static ecapa *engine;
 
 int hm_run(const struct hm_callbacks *cb, void *ctx)
@@ -66,10 +67,17 @@ int hm_store_put(const char *key, const void *buf, size_t len, int *why)
     return 0;
 }
 
+int store_confirmed(const char *key, const void *buf, size_t len, int *why)
+{
+    assert(S.enroll.slot && S.enroll.count == CAPTURES);
+    return hm_store_put(key, buf, len, why);
+}
+
 int hm_entity_state(const char *key, const char *value)
 {
     assert(strlen(value) <= 255);
     if (!strcmp(key, "statistics")) strcpy(stats, value);
+    if (!strcmp(key, "speaker")) strcpy(speaker, value);
     updates++;
     return 0;
 }
@@ -80,6 +88,9 @@ static int test_embed(ecapa *e, const float *f, int n, float *out)
     frames = n;
     memset(out, 0, sizeof(vector));
     out[0] = 2;  /* the callback must normalize this */
+    if (test_axis < 0) out[0] = -1;
+    if (test_axis > 0) { out[0] = 0.8f; out[test_axis] = 0.6f; }
+    millis += embed_delay;
     return 0;
 }
 
@@ -92,7 +103,8 @@ static void fresh(void)
     on_config(NULL, NULL, 0);
     millis = 100000;
     frames = writes = updates = fail_write = 0;
-    stats[0] = 0;
+    test_axis = embed_delay = 0;
+    stats[0] = speaker[0] = 0;
 }
 
 /* A unit vector whose cosine with the normalized test embedding is x. */
@@ -158,6 +170,7 @@ static void storage(void)
     S.model_crc = 123;
     S.n_total = 43; S.n_known = 31; S.n_unknown = 10; S.n_short = 2;
     for (int i = 0; i < NV; i++) {
+        S.v[i].flags = i == 1 ? ENROLLED : 0;
         S.v[i].learned = 11 + i;
         S.v[i].heard = 21 + i;
         S.v[i].nex = NEX;
@@ -171,12 +184,13 @@ static void storage(void)
         pool_add(v);
     }
     save();
-    assert(length == 6460 && writes == 1 && !memcmp(record, "SPV3", 4));
+    assert(length == 6460 && writes == 1 && !memcmp(record, "SPV4", 4));
     fresh();
     load();
     assert(S.store_crc == 123 && S.tick == NV*NEX && S.npool == POOL);
     assert(S.n_total == 43 && S.n_known == 31 && S.n_unknown == 10 && S.n_short == 2);
     for (int i = 0; i < NV; i++) {
+        assert(S.v[i].flags == (i == 1 ? ENROLLED : 0));
         assert(S.v[i].learned == 11u + i && S.v[i].heard == 21u + i && S.v[i].nex == NEX);
         for (int j = 0; j < NEX; j++) {
             assert(S.v[i].age[j] == (unsigned)(i*NEX + j + 1));
@@ -190,7 +204,7 @@ static void storage(void)
     }
 
     /* Every strict prefix, trailing garbage and a size beyond the SDK buffer. */
-    for (size_t n = 0; n < V3_MAX; n++) assert(!load_v3(record, n));
+    for (size_t n = 0; n < V3_MAX; n++) assert(!load_samples(record, n));
     length = V3_MAX - 1; empty_after_load();
     length = V3_MAX + 1; empty_after_load();
     length = LOAD_MAX + 1; empty_after_load();
@@ -201,6 +215,23 @@ static void storage(void)
         empty_after_load();
         record[4*field] ^= 0x80;
     }
+    record[V3_HEAD+12] = 2;
+    empty_after_load();
+    record[V3_HEAD+12] = 0;
+    uint8_t scale[4];
+    memcpy(scale, record + V3_HEAD+20, 4);
+    memset(record + V3_HEAD+20, 0xff, 4);
+    empty_after_load();
+    memcpy(record + V3_HEAD+20, scale, 4);
+
+    /* Old reserved words, even nonzero ones, cannot grant enrollment. */
+    record[3] = '3'; record[4] = 3;
+    for (size_t n = 0; n < V3_MAX; n++) assert(!load_samples(record, n));
+    fresh(); load();
+    assert(S.dirty && S.npool == POOL && S.store_crc == 123 && used_voices() == NV);
+    for (int i = 0; i < NV; i++) assert(!S.v[i].flags && S.v[i].nex == NEX);
+    save();
+    assert(!memcmp(record, "SPV4", 4) && !record[V3_HEAD+V3_VOICE+12]);
     fresh();
     S.model_crc = 456;
     mark();
@@ -422,9 +453,9 @@ static void actions(void)
     report(0, 0.75, 2, 1200, 0);
     assert(!strcmp(stats, "1 requests · 1 known · 0 unknown · 0 too short | Voice 1 1 · Voice 2 1 · Voice 3 free"
                           " | 1 unknown kept | last: Voice 1, likeness 75, 1.2 s"));
-    assert(updates == 4);
+    assert(updates == 5);
     publish();
-    assert(updates == 4);
+    assert(updates == 5);
     S.saved_ms = millis;
     press("forget_3");
     assert(!S.pend && strstr(stats, "Voice 3 is free already"));
@@ -454,6 +485,203 @@ static void actions(void)
     assert(strstr(stats, "all voices forgotten"));
 }
 
+static void mode(const char *value)
+{
+    struct hm_setting config = {"mode", value};
+    on_config(NULL, &config, 1);
+}
+
+/* Different axes have mutual similarity 0.64. Pass lead-in, run numbers
+ * and sample counts through the same callbacks as the broker. */
+static void attempt(int run, int axis, int n, int why, int dropped, int clip, int gap)
+{
+    static int16_t pcm[LEADIN + BUF_SAMPLES + 1];
+    memset(pcm, 0, sizeof pcm);
+    for (int i = 0; i < n; i++) pcm[LEADIN+i] = i % 2 ? 300 : -300;
+    if (clip) pcm[LEADIN] = clip;
+    frames = 0;
+    test_axis = axis;
+    on_request_start(NULL, run, 1, 0, "");
+    on_request_audio(NULL, run, gap, pcm + gap, LEADIN + n - gap);
+    on_request_end(NULL, run, why, LEADIN + n, dropped);
+    test_axis = 0;
+    assert(!S.active && !S.len);
+    for (int i = 0; i < BUF_SAMPLES; i++) assert(!S.buf[i]);
+}
+
+static void take(int run, int axis)
+{
+    attempt(run, axis, SR, HM_REQEND_HA, 0, 0, 0);
+}
+
+static void cleared(void)
+{
+    assert(!S.enroll.slot && !S.enroll.count);
+    for (int i = 0; i < CAPTURES; i++)
+        assert(!S.enroll.runs[i] && !dot(S.enroll.ex[i], S.enroll.ex[i]));
+}
+
+static void enrollment(void)
+{
+    fresh();
+    S.model_crc = 123;
+    assert(!S.enrolled_only);
+    seed(0, 1);
+    request(SR, HM_REQEND_HA, 0);
+    assert(!strcmp(speaker, "Voice 1"));
+    S.ready = 1;
+    S.npool = 2;
+    mode("enrolled");
+    assert(S.enrolled_only && !S.npool && S.last == -1 && !strcmp(speaker, "unknown"));
+    for (int i = 0; i < 4; i++) request(SR, HM_REQEND_HA, 0);
+    assert(S.n_unknown == 4 && !S.npool && used_voices() == 1 && S.v[0].heard == 2);
+    press("enroll_0"); press("enroll_4"); press("enroll_1x");
+    cleared();
+    on_request_start(NULL, 5, 1, 0, "");
+    press("enroll_2");
+    on_request_end(NULL, 5, HM_REQEND_HA, SR, 0);
+    assert(strstr(stats, "Voice 2: 0/3") && !S.enroll.count);
+    for (int why = HM_REQEND_CANCELLED; why <= HM_REQEND_MUTED; why++) {
+        attempt(6, 4, SR, why, 0, 0, 0);
+        assert(!frames && !S.enroll.count);
+    }
+    attempt(7, 4, SR, HM_REQEND_HA, 1, 0, 0);
+    assert(!frames && strstr(stats, "missing audio"));
+    attempt(8, 4, SR, HM_REQEND_HA, 0, 0, 1);
+    assert(!frames && strstr(stats, "missing audio"));
+    on_request_start(NULL, 9, 1, 0, "");
+    on_request_end(NULL, 9, HM_REQEND_HA, 4, 0);
+    assert(strstr(stats, "missing audio"));
+    attempt(10, 4, SR-1, HM_REQEND_HA, 0, 0, 0);
+    assert(!frames && strstr(stats, "too short"));
+    attempt(11, 4, SR, HM_REQEND_HA, 0, INT16_MIN, 0);
+    assert(!frames && strstr(stats, "clipped"));
+    attempt(12, 4, SR, HM_REQEND_HA, 0, INT16_MAX, 0);
+    assert(!frames && strstr(stats, "clipped"));
+    attempt(13, 4, BUF_SAMPLES+1, HM_REQEND_HA, 0, 0, 0);
+    assert(!frames && strstr(stats, "clipped"));
+    attempt(14, 4, 5*SR, HM_REQEND_HA, 0, 0, 0);
+    assert(!frames && strstr(stats, "length limit") && !S.enroll.count);
+    take(15, 4);
+    assert(strstr(stats, "1/3") && !S.v[1].learned);
+    take(15, 5);
+    assert(strstr(stats, "duplicate") && S.enroll.count == 1);
+    take(16, 4);
+    assert(strstr(stats, "duplicate") && S.enroll.count == 1);
+    take(17, -1);
+    assert(strstr(stats, "inconsistent") && S.enroll.count == 1);
+    attempt(18, 5, SR, HM_REQEND_HEARD_HERE, 0, 0, 0);
+    assert(strstr(stats, "2/3") && !writes);
+    S.learn_thr = 65;
+    take(19, 6);
+    assert(strstr(stats, "threshold") && !writes && S.enroll.count == 2);
+    S.learn_thr = 60; S.threshold = 65;
+    take(20, 6);
+    assert(strstr(stats, "threshold") && !writes);
+    S.threshold = 50;
+    take(21, 6);
+    cleared();
+    assert(writes == 1 && strstr(stats, "enrolled (3/3)") && S.v[1].flags == ENROLLED);
+    assert(S.v[1].nex == 3 && !S.npool && !strcmp(speaker, "unknown"));
+    assert(length == 44+3*1616 && record[44+1616+12] == 1);
+    fresh();
+    mode("enrolled"); load();
+    assert(S.model_crc == 123 && !S.v[0].flags && S.v[1].flags == ENROLLED);
+    struct voice before = S.v[1];
+    uint32_t tick = S.tick;
+    request(SR, HM_REQEND_HA, 0);
+    assert(S.last == 1 && !strcmp(speaker, "Voice 2") && S.v[1].heard == before.heard+1);
+    before.heard++;
+    assert(!memcmp(&S.v[1], &before, sizeof before) && tick == S.tick);
+    press("enroll_3"); take(30, 7);
+    assert(!S.enroll.count && strstr(stats, "another enrolled voice"));
+    press("enroll_2"); take(31, 4); take(32, 5);
+    uint8_t prior[V3_MAX]; memcpy(prior, record, length);
+    fail_write = 1;
+    take(33, 6);
+    cleared();
+    assert(strstr(stats, "not saved") && !writes && S.tick == tick);
+    assert(!memcmp(prior, record, length) && !memcmp(&before, &S.v[1], sizeof before));
+    fail_write = 0;
+    press("enroll_2"); take(34, 4); press("enroll_2");
+    cleared();
+    assert(strstr(stats, "cancelled") && !memcmp(&before, &S.v[1], sizeof before));
+    press("enroll_2"); take(35, 4);
+    millis += ENROLL_MS-1; S.saved_ms = millis; on_tick(NULL);
+    assert(S.enroll.count == 1);
+    millis++; on_tick(NULL); cleared();
+    assert(strstr(stats, "expired") && !memcmp(&before, &S.v[1], sizeof before));
+    press("enroll_2"); take(36, 4); take(37, 5);
+    embed_delay = ENROLL_MS;
+    take(38, 6); cleared();
+    assert(!writes && !memcmp(&before, &S.v[1], sizeof before));
+    embed_delay = 0;
+    press("enroll_2"); take(39, 4); mode("automatic"); cleared();
+    assert(!S.enrolled_only && !S.npool);
+    press("enroll_2"); take(40, 4);
+    on_files(NULL, MODEL_LIST, &(struct hm_item){.id="replacement"}, 1);
+    cleared();
+    assert(S.need_load && !memcmp(&before, &S.v[1], sizeof before));
+
+    fresh();
+    mode("enrolled");
+    S.threshold = 60;
+    seed(0, 0.68f); S.v[0].flags = ENROLLED; /* other score .544, margin .096 */
+    press("enroll_2"); take(1, 4); take(2, 5); take(3, 6);
+    assert(strstr(stats, "ambiguous") && S.enroll.count == 2 && !writes);
+    press("reset"); cleared(); press("reset");
+    assert(!used_voices() && !S.v[0].flags);
+    press("enroll_1"); take(4, 4); take(5, 5); take(6, 6);
+    assert(S.v[0].flags == ENROLLED);
+    press("forget_1"); press("forget_1");
+    assert(!S.v[0].flags && !S.v[0].learned);
+}
+
+static void enrollment_transitions(void)
+{
+    fresh();
+    S.model_crc = 123;
+    press("enroll_3");
+    take(101, 4); take(102, 5); take(103, 6);
+    assert(S.v[2].flags == ENROLLED && writes == 1);
+    struct voice before = S.v[2];
+    press("enroll_3");
+    take(104, 7); take(105, 8);
+    assert(!memcmp(&before, &S.v[2], sizeof before) && writes == 1);
+    take(106, 9);
+    assert(writes == 2 && S.v[2].flags == ENROLLED && S.v[2].age[0] == 4);
+    assert(!S.v[2].ex[0][4] && S.v[2].ex[0][7] > 0.5f);
+    fresh(); load();
+    assert(S.v[2].flags == ENROLLED && S.v[2].ex[0][7] > 0.5f);
+    before = S.v[2];
+    request(SR, HM_REQEND_HA, 0);
+    before.heard++;
+    assert(!S.enrolled_only && S.last == 2 && !memcmp(&before, &S.v[2], sizeof before));
+
+    /* A request interrupted by cancellation or a mode change cannot turn
+     * into ordinary training data when its final packet arrives. */
+    for (int cancel = 0; cancel < 2; cancel++) {
+        press("enroll_1");
+        take(107, -1);
+        assert(S.enroll.count == 1);
+        on_request_start(NULL, 108, 1, 0, "");
+        int16_t pcm = 900;
+        on_request_audio(NULL, 108, LEADIN, &pcm, 1);
+        assert(S.buf[0] == pcm);
+        if (cancel) press("enroll_1");
+        else mode("enrolled");
+        on_request_end(NULL, 108, HM_REQEND_HA, LEADIN+1, 0);
+        cleared();
+        assert(!S.active && !S.buf[0] && S.n_total == 1 && !S.npool);
+    }
+    S.npool = 2;
+    mode("automatic");
+    assert(!S.npool);
+    S.eng = NULL;
+    press("enroll_1");
+    cleared();
+}
+
 void check_logic(ecapa *model)
 {
     engine = model;
@@ -464,5 +692,7 @@ void check_logic(ecapa *model)
     lifecycle();
     decisions();
     actions();
-    puts("main.c storage, matching, lifecycle and actions passed");
+    enrollment();
+    enrollment_transitions();
+    puts("main.c storage, matching, lifecycle, actions and enrollment passed");
 }

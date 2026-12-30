@@ -36,7 +36,20 @@ if a.judge:
     if not a.qemu:
         ap.error("--judge needs --qemu")
     from arm_trace import check_trace
-REQUIRES = list(json.load(open(os.path.join(os.path.dirname(__file__), "..", "manifest.json")))["requires"].items())
+manifest = json.load(open(os.path.join(os.path.dirname(__file__), "..", "manifest.json")))
+REQUIRES = list(manifest["requires"].items())
+assert set(manifest["requires"]) == {"core", "files", "storage", "request.audio", "ha.entities", "ha.actions"}
+cap = manifest["capabilities"]
+assert set(cap) == set(manifest["requires"]) - {"core"}
+assert {e["name"]: e["kind"] for e in cap["ha.entities"]} == {
+    "speaker": "text_sensor", "statistics": "text_sensor",
+    **{f"voice_{i}": "binary_sensor" for i in range(1, 4)}}
+assert {a["name"] for a in cap["ha.actions"]} == {"reset"} | {
+    f"{verb}_{i}" for i in range(1, 4) for verb in ("enroll", "forget")}
+assert all(not action.get("calls") for action in cap["ha.actions"])
+mode_setting = next(v for v in manifest["settings"] if v["name"] == "mode")
+assert mode_setting["type"] == "select" and mode_setting["default"] == "automatic"
+assert mode_setting["options"] == ["automatic", "enrolled"]
 
 def clip(path, sec):
     x = np.fromfile(path, np.int16); n = int(sec * 16000); st = max(0, len(x) // 2 - n // 2)
@@ -51,10 +64,10 @@ def competing_speech(target, background, snr_db):
     return np.rint(mix * (30000 / np.max(np.abs(mix)))).astype(np.int16)
 
 def profiles(record):
-    # SPV3 has a mutable statistics header and trailing unknown pool. Compare
+    # SPV4 has a mutable statistics header and trailing unknown pool. Compare
     # every byte of the three voice records, including ages and sample counts.
     magic, version, _, slots, samples, pool = struct.unpack_from("<6I", record)
-    assert (magic, version, slots, samples) == (0x33565053, 3, 3, 8)
+    assert (magic, version, slots, samples) == (0x34565053, 4, 3, 8)
     end = 44 + slots * (16 + samples * (4 + 4 + 192))
     assert len(record) == end + pool * (4 + 192)
     return record[44:end]
@@ -71,7 +84,8 @@ def say(good, what):
     print(("ok   " if good else "FAIL ") + what); ok_all = ok_all and bool(good)
 
 class Plugin:
-    def __init__(self, store):
+    def __init__(self, store, mode=None):
+        self.refuse_next = 0
         self.store = store; self.states = {}; self.log = []
         self.b, p = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         fd = p.fileno()
@@ -89,6 +103,8 @@ class Plugin:
         self.b.send(msg(WELCOME, mid, struct.pack("<I", 1) + s("Echo Dot (5th Gen)") + s("echo-test") + s("Test Echo") + s("Europe/Istanbul")
                         + struct.pack("<H", len(REQUIRES)) + b"".join(s(n) + struct.pack("<H", v) for n, v in REQUIRES)))
         sets = NAMES + [("threshold", "50"), ("learn_threshold", "60"), ("max_seconds", "4"), ("unknown", "unknown")]
+        if mode:
+            sets.append(("mode", mode))
         self.b.send(msg(CONFIG, 0, struct.pack("<H", len(sets)) + b"".join(s(k) + s(v) for k, v in sets)))
         item = s("ecapa512_fp16") + bytes([1]) + s("ECAPA TDNN 512 fp16") + struct.pack("<HH", 0, 1) + s(".spk") + struct.pack("<I", os.path.getsize(a.model))
         self.b.send(msg(FILES, 0, s("model") + struct.pack("<H", 1) + item))
@@ -110,6 +126,10 @@ class Plugin:
             key, _ = rs(body, 0); v = self.store.get(key.decode())
             self.b.send(msg(STORE_VALUE, mid, s(v)) if v is not None else msg(ERR, mid, struct.pack("<H", 6)))
         elif k == STORE_PUT:
+            if self.refuse_next:
+                self.b.send(msg(ERR, mid, struct.pack("<H", self.refuse_next)))
+                self.refuse_next = 0
+                return
             key, at = rs(body, 0); v, _ = rs(body, at); self.store[key.decode()] = v; self.b.send(msg(OK, mid))
         elif k == STORE_DEL:
             key, _ = rs(body, 0); self.store.pop(key.decode(), None); self.b.send(msg(OK, mid))
@@ -145,7 +165,7 @@ class Plugin:
     def action(self, act):
         self.b.send(msg(ACTION, 0, s(act) + bytes([2]) + s("") + struct.pack("<H", 0))); self.settle(0.3)
 
-    def request(self, pcm, run, timeout, *, end=REQEND_HA, dropped=0, leadin=0):
+    def request(self, pcm, run, timeout, *, end=REQEND_HA, dropped=0, leadin=0, progress=None):
         x, y = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.b.sendmsg([msg(REQ_START, 0, struct.pack("<IBB", run, 1, 0) + s("Alexa"))],
                        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [y.fileno()]))]); y.close()
@@ -160,6 +180,9 @@ class Plugin:
         x.close()
         n0 = self.count()
         self.b.send(msg(REQ_END, 0, struct.pack("<IBII", run, end, len(audio), dropped)))
+        if progress:
+            self.wait(lambda k, b: k == ENTITY_STATE and progress in self.states["statistics"], timeout, progress)
+            return self.voice()
         if end == REQEND_MUTED or dropped:
             # No result is expected. Synchronize on the next control message.
             self.b.send(msg(PING, run))
@@ -167,7 +190,10 @@ class Plugin:
             return self.voice()
         self.wait(lambda k, b: self.count() > n0, timeout, f"result of run {run}")
         self.settle(0.05)
-        return self.voice()
+        voice = self.voice()
+        expected = NAMES[voice-1][1] if voice else "unknown"
+        assert self.states.get("speaker") == expected
+        return voice
 
     def stop(self):
         self.b.send(msg(STOP, 0))
@@ -304,12 +330,12 @@ say(p.states["statistics"].startswith("5 requests") and "Anna 3" in p.states["st
 v = req(p, by[B][3])
 say(v == 1, f"a request of that voice -> Voice {v}")
 rc = p.stop(); say(rc == 0, f"STOP: exit {rc}")
-say(store3["voices"][:4] == struct.pack("<I", 0x33565053), "saved again in the new form (SPV3) at STOP")
+say(store3["voices"][:4] == b"SPV4", "saved again in the new form (SPV4) at STOP")
 if not a.quick:
-    # V3 saved from a live session. Ensure the fixture actually contains both
+    # V4 saved from a live session. Ensure the fixture actually contains both
     # profiles and pending unknowns before checking the model binding.
-    def loaded_plugin(values):
-        plugin = Plugin(values)
+    def loaded_plugin(values, mode=None):
+        plugin = Plugin(values, mode)
         plugin.wait(lambda k, b: plugin.count() >= 0, 120 if a.qemu else 20, "model and storage")
         return plugin
 
@@ -341,23 +367,36 @@ if not a.quick:
     say(p.states["statistics"] == empty, "reset persisted across restart")
     say(p.stop() == 0, "STOP after restart")
 
+    legacy = b"SPV3" + struct.pack("<I", 3) + live[8:]
+    migrated = {"voices": legacy}
+    p = loaded_plugin(migrated)
+    say(p.stop() == 0 and migrated["voices"][:4] == b"SPV4"
+        and all(not struct.unpack_from("<I", migrated["voices"], 56+i*1616)[0] for i in range(3)),
+        "V3 voices migrated as automatic")
+    p = loaded_plugin(migrated, "enrolled")
+    say(req(p, probe) == 0 and p.stop() == 0 and len(migrated["voices"]) == 44+3*1616,
+        "enrolled ignores automatic voices and clears the old pool")
+
     # Compare against a fresh startup, including the statistics and every slot.
     # A two-entry legacy record has one complete entry and a truncated second.
     entry = v1[16:]
     second = bytes([5]) + b"user2" + entry[6:]
     partial = change_word(v1, 12, 2) + second[:-1]
     cases = [
+        ("v4 short", "voices", live[:-1]),
+        ("v4 invalid flags", "voices", change_word(live, 56, 2)),
+        ("v4 invalid count", "voices", change_word(live, 52, 9)),
         ("v2 short", "voices", v2[:-1]),
         ("v2 trailing data", "voices", v2 + b"x"),
         ("v2 wrong NV", "voices", change_word(v2, 12, 4)),
-        ("v3 short", "voices", live[:-1]),
-        ("v3 trailing data", "voices", live + b"x"),
-        ("v3 wrong magic", "voices", change_word(live, 0, 0)),
-        ("v3 wrong NV", "voices", change_word(live, 12, 2)),
-        ("v3 wrong NEX", "voices", change_word(live, 16, 7)),
-        ("v3 invalid pool count", "voices", change_word(live, 20, 9)),
+        ("v3 short", "voices", legacy[:-1]),
+        ("v3 trailing data", "voices", legacy + b"x"),
+        ("v3 wrong magic", "voices", change_word(legacy, 0, 0)),
+        ("v3 wrong NV", "voices", change_word(legacy, 12, 2)),
+        ("v3 wrong NEX", "voices", change_word(legacy, 16, 7)),
+        ("v3 invalid pool count", "voices", change_word(legacy, 20, 9)),
         ("v1 truncated second entry", "profiles", partial),
-        ("v3 slot sample count exceeds NEX", "voices", change_word(live, 44 + 8, 9)),
+        ("v3 slot sample count exceeds NEX", "voices", change_word(legacy, 44 + 8, 9)),
     ]
     for label, key, blob in cases:
         values = {key: blob}
@@ -366,6 +405,81 @@ if not a.quick:
         rc = p.stop()
         say(rc == 0 and actual == empty and p.voice() == 0,
             f"{label} starts empty (exit {rc}, keys {sorted(values)}, state '{actual}')")
+
+    # Explicit enrollment never persists partial samples or learns from a
+    # rejected capture. Use different complete two-second LibriSpeech crops.
+    enrolled = {}
+    p = loaded_plugin(enrolled, "enrolled")
+    p.action("enroll_1")
+    say("Voice 1: 0/3" in p.states["statistics"], "armed voice 1")
+    p.action("enroll_1")
+    say("cancelled" in p.states["statistics"], "second press cancels enrollment")
+    p.action("enroll_1")
+    for status, audio, extra in [
+            ("muted", signal, {"end": REQEND_MUTED}),
+            ("missing audio", signal, {"dropped": 1}),
+            ("too short", signal[:3200], {}),
+            ("incomplete request", signal, {"end": 3}),
+            ("clipped", np.full(16000, 32767, np.int16), {})]:
+        p.request(audio, run, per, progress=status, **extra)
+        run += 1
+        say("0/3" in p.states["statistics"] and not enrolled, "capture rejected: " + status)
+    # The second crop scores only 0.43 against the first. Keep the first,
+    # then complete with two mutually consistent utterances (all pairs >0.60).
+    for i, status in [(0, "1/3"), (1, "inconsistent voice"), (4, "2/3"), (5, "enrolled (3/3)")]:
+        p.request(clip(by[A][i], 2), run, per, progress=status)
+        run += 1
+        say(bool(enrolled) == (i == 5) and p.states["speaker"] == "unknown" and not p.voice(),
+            "training is separate from identification: " + status)
+    committed = enrolled["voices"]
+    assert struct.unpack_from("<4I", committed, 44) == (3, 0, 3, 1)
+    assert len(committed) == 44 + 3*1616
+    p.action("enroll_2")
+    p.request(clip(by[A][0], 2), run, per, progress="another enrolled voice")
+    run += 1
+    p.request(clip(by[B][0], 2), run, per, progress="1/3")
+    run += 1
+    say(p.stop() == 0 and enrolled["voices"] == committed, "restart discards staging")
+
+    p = loaded_plugin(enrolled, "enrolled")
+    say("Enrolling" not in p.states["statistics"], "restart disarmed")
+    p.action("enroll_1")
+    for i, status in enumerate(("1/3", "2/3", "not saved")):
+        if i == 2:
+            p.refuse_next = 4  # BUSY: a normal SDK write would retry at STOP
+        p.request(clip(by[B][i], 2), run, per, progress=status)
+        run += 1
+    say(p.stop() == 0 and enrolled["voices"] == committed, "busy replacement never queued or committed")
+    p = loaded_plugin(enrolled, "enrolled")
+    say(p.request(clip(by[A][0], 2), run, per) == 1 and p.states["speaker"] == NAMES[0][1],
+        "saved enrollment recognized after failed replacement")
+    run += 1
+    # Reload normalizes each int8 print. Its scale becomes 127 / ||codes||.
+    # Check that rounding independently, then compare every byte within this run.
+    def recognized_saved():
+        return struct.unpack_from("<I", enrolled["voices"], 24)[0] == 1
+
+    if not recognized_saved():
+        p.wait(lambda k, b: recognized_saved(), 5, "recognized voice saved")
+    recognized = enrolled["voices"]
+    expected = bytearray(committed)
+    struct.pack_into("<I", expected, 48, 1)  # heard
+    for offset in (64, 264, 464):
+        codes = np.frombuffer(committed, np.int8, 192, offset+4).astype(float)
+        scale = struct.unpack_from("<f", recognized, offset)[0]
+        assert abs(scale - 127 / np.linalg.norm(codes)) < 1e-6
+        struct.pack_into("<f", expected, offset, scale)
+    assert profiles(recognized) == profiles(expected) and recognized[40:44] == committed[40:44]
+    say(p.request(clip(by[B][0], 2), run, per) == 0 and p.states["speaker"] == "unknown",
+        "unenrolled speaker unknown")
+    run += 1
+    say(p.stop() == 0 and enrolled["voices"][40:] == recognized[40:]
+        and struct.unpack_from("<I", enrolled["voices"], 20)[0] == 0,
+        "ordinary requests never adapt, fill spares or pool in enrolled mode")
+    mismatch = {"voices": change_word(committed, 8, crc ^ 1)}
+    p = loaded_plugin(mismatch, "enrolled")
+    say(p.stop() == 0 and not any(profiles(mismatch["voices"])), "model change clears enrolled flags and prints")
+
 
 print("plugin log:"); [print("   ", l) for l in p.log[-6:]]
 print("-> OK" if ok_all else "-> FAIL", f"({time.time() - t0:.0f} s)")

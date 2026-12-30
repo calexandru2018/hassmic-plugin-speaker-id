@@ -32,7 +32,7 @@ QEMU ?= qemu-arm
 ONNX ?= ../models/wespeaker-voxceleb-ecapa-tdnn512/voxceleb_ECAPA512.onnx
 
 SPK := models/ecapa512_fp16.spk
-SRC := $(wildcard src/*.c) sdk/hmplugin.c
+SRC := $(wildcard src/*.c)
 HDR := $(wildcard src/*.h) sdk/hassmic_plugin.h sdk/plugmsg.h
 # -ffast-math: NEON for the float loops on ARMv7 (3.5x on an Echo Dot 5, the same voice prints)
 CFLAGS := -O3 -ffast-math -Wall -Wextra -static -Wl,-z,noexecstack -Isdk -Isrc
@@ -40,13 +40,13 @@ PKG := build/$(ID)-$(VERSION).hmp
 
 all: $(PKG)
 
-build/$(ID): $(SRC) $(HDR)
+build/$(ID): $(SRC) sdk/hmplugin.c $(HDR)
 	@mkdir -p build
 	$(if $(PLUGIN_CC),,$(error no musl toolchain: install zig, or set PLUGIN_CC))
 	$(PLUGIN_CC) $(CFLAGS) -s $(SRC) -lm -o $@
 	python3 sdk/plugcheck.py elf $@
 
-build/$(ID)-host: $(SRC) $(HDR)
+build/$(ID)-host: $(SRC) sdk/hmplugin.c $(HDR)
 	@mkdir -p build
 	$(HOST_CC) $(CFLAGS) $(SRC) -lm -o $@
 	python3 sdk/plugcheck.py elf $@ --arch x86_64
