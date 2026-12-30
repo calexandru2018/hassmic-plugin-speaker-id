@@ -1,25 +1,22 @@
 """spk_check.py model.onnx a.spk [b.spk ...]
 1) reads the .spk (CRC), compares the tensors with the ONNX;
-2) puts the decoded weights into the ONNX and compares the embeddings of LibriSpeech (12 speakers x 10);
+2) puts the decoded weights into the ONNX and compares the embeddings of LibriSpeech (default tests/data);
 3) EER for whole files and for 2 s crops (original against .spk)."""
-import sys, glob, os, itertools
+import argparse, os, itertools
 import numpy as np, onnx, onnxruntime as ort
 from onnx import numpy_helper
-import kaldi_native_fbank as knf
+from reference import DATA, clips, fbank
 import spkfile
 
-ONNX = sys.argv[1]; SPKS = sys.argv[2:]
-m0 = onnx.load(ONNX)
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument("onnx")
+ap.add_argument("spks", nargs="+")
+ap.add_argument("--data", default=DATA)
+args = ap.parse_args()
+m0 = onnx.load(args.onnx)
 orig = {i.name: numpy_helper.to_array(i) for i in m0.graph.initializer}
 
-def fbank(pcm):
-    o = knf.FbankOptions(); o.frame_opts.samp_freq = 16000; o.frame_opts.dither = 0.0
-    o.frame_opts.window_type = "hamming"; o.mel_opts.num_bins = 80
-    fb = knf.OnlineFbank(o); fb.accept_waveform(16000, pcm.astype(np.float32).tolist()); fb.input_finished()
-    f = np.array([fb.get_frame(i) for i in range(fb.num_frames_ready)], np.float32)
-    return f - f.mean(0, keepdims=True)
-
-files = sorted(glob.glob("/root/spk/data/ls_eval/*.s16"))
+files = clips(args.data)
 labels = [int(os.path.basename(f).split("_")[0]) for f in files]
 pcms = [np.fromfile(f, np.int16) for f in files]
 full = [fbank(p) for p in pcms]
@@ -55,7 +52,7 @@ E0f, E0c = embs(s0, full), embs(s0, crop)
 e, th = eer(E0f); ec, thc = eer(E0c)
 print(f"{'original ONNX f32':26} EER whole {e:5.2f}% (threshold {th:.3f})  EER 2 s {ec:5.2f}% (threshold {thc:.3f})")
 
-for p in SPKS:
+for p in args.spks:
     mid, crc, t = spkfile.read(p)
     worst_rel = 0.0; missing = set(orig) - set(t)
     for name, (dt, a) in t.items():

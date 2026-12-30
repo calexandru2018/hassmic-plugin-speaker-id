@@ -242,8 +242,12 @@ mode: restart
 make            # build/speaker-id-<version>.hmp, signed with secrets/author.key
 make host       # build/speaker-id-host: the same plugin for the PC
 make test       # against a stand-in hassmic (tools/broker_test.py), with LibriSpeech voices
-make model      # models/ecapa512_fp16.spk from WeSpeaker's ONNX (tools/onnx2spk.py)
+make model      # overwrite models/ecapa512_fp16.spk from WeSpeaker's ONNX
+make parity-offline  # compare weights and Kaldi features without ONNX
+make parity ONNX=build/voxceleb_ECAPA512.onnx  # verify rebuild and embeddings
 ```
+
+See [model provenance and parity checks](models/SOURCE.md) for the pinned download and Python dependencies.
 
 | File | |
 |---|---|

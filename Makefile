@@ -11,6 +11,9 @@
 #                        (INDEX: a checkout of hassmic-plugins; RELEASED=<the release's asset, downloaded>)
 #   make sync | drift    take the SDK from HASSMIC | say where sdk/ differs from it (tools/sync.sh)
 #   make model           models/ecapa512_fp16.spk from WeSpeaker's ONNX (tools/onnx2spk.py; ONNX=...)
+#   make model-repro     verify pinned digests and byte-compare a temporary rebuild (see models/SOURCE.md)
+#   make parity-offline  compare decoded weights and Kaldi features without ONNX
+#   make parity          check rebuild, weights, features and end-to-end cosine against ONNX
 #   make clean
 HASSMIC ?= ../echo-dot-assist
 INDEX ?= ../hassmic-plugins
@@ -25,6 +28,7 @@ PY ?= python3
 QEMU ?= qemu-arm
 ONNX ?= ../models/wespeaker-voxceleb-ecapa-tdnn512/voxceleb_ECAPA512.onnx
 
+SPK := models/ecapa512_fp16.spk
 SRC := $(wildcard src/*.c) sdk/hmplugin.c
 HDR := $(wildcard src/*.h) sdk/hassmic_plugin.h sdk/plugmsg.h
 # -ffast-math: NEON for the float loops on ARMv7 (3.5x on an Echo Dot 5, the same voice prints)
@@ -97,9 +101,29 @@ drift:
 
 model:
 	@mkdir -p models
-	cd tools && $(PY) onnx2spk.py $(abspath $(ONNX)) ../models/ecapa512_fp16.spk --mode fp16
+	$(PY) tools/onnx2spk.py "$(ONNX)" $(SPK) --mode fp16
+
+model-repro:
+	$(PY) tools/onnx2spk.py "$(ONNX)" $(SPK) --mode fp16 --check
+
+build/test_model: tools/test_model.c src/spkmodel.c
+build/test_fbank: tools/test_fbank.c src/fbank.c
+build/test_ecapa: tools/test_ecapa.c src/fbank.c src/ecapa.c src/spkmodel.c
+
+build/test_model build/test_fbank build/test_ecapa: $(HDR)
+	@mkdir -p build
+	$(HOST_CC) $(CFLAGS) $(filter %.c,$^) -lm -o $@
+
+parity-offline: build/test_model build/test_fbank
+	$(PY) tools/cmp_model.py build/test_model $(SPK)
+	$(PY) tools/cmp_fbank.py build/test_fbank --onnx ""
+
+parity: model-repro build/test_model build/test_fbank build/test_ecapa
+	$(PY) tools/cmp_model.py build/test_model $(SPK)
+	$(PY) tools/cmp_fbank.py build/test_fbank --onnx "$(ONNX)"
+	SPK_ONLY_CROP= $(PY) tools/cmp_ecapa.py build/test_ecapa $(SPK) --onnx "$(ONNX)"
 
 clean:
 	rm -rf build
 
-.PHONY: all host key test release-test index-check sync drift model clean
+.PHONY: all host key test release-test index-check sync drift model model-repro parity-offline parity clean

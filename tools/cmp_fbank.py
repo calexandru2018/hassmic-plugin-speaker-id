@@ -1,15 +1,15 @@
-"""Compares the C fbank with kaldi-native-fbank (the reference) and checks the ECAPA embedding of both."""
-import subprocess, sys, os
-import numpy as np
-import kaldi_native_fbank as knf
-import onnxruntime as ort
+"""Compare C mel weights and log energies with Kaldi, optionally checking ONNX embeddings."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 
-BIN = sys.argv[1]
-MODEL = "/root/spk/models/wespeaker-voxceleb-ecapa-tdnn512/voxceleb_ECAPA512.onnx"
-TMP = "/tmp/spk_fb"
-os.makedirs(TMP, exist_ok=True)
+import kaldi_native_fbank as knf
+import numpy as np
+from reference import SR, fbank, options, session
+
 rng = np.random.default_rng(1234)
-SR = 16000
 
 def speechlike(sec):
     n = int(sec * SR); t = np.arange(n) / SR
@@ -30,45 +30,64 @@ sigs = {
     "clipped_1s": np.clip(rng.standard_normal(SR) * 40000, -32768, 32767),
 }
 
-def ref_fbank(pcm):
-    o = knf.FbankOptions()
-    o.frame_opts.samp_freq = SR
-    o.frame_opts.dither = 0.0
-    o.frame_opts.window_type = "hamming"
-    o.frame_opts.frame_length_ms = 25
-    o.frame_opts.frame_shift_ms = 10
-    o.frame_opts.snip_edges = True
-    o.mel_opts.num_bins = 80
-    fb = knf.OnlineFbank(o)
-    fb.accept_waveform(SR, pcm.astype(np.float32).tolist())
-    fb.input_finished()
-    return np.array([fb.get_frame(i) for i in range(fb.num_frames_ready)], dtype=np.float32)
 
-sess = ort.InferenceSession(MODEL, providers=["CPUExecutionProvider"])
-inp = sess.get_inputs()[0].name
-def emb(f):
-    f = f - f.mean(0, keepdims=True)
-    return sess.run(None, {inp: f[None].astype(np.float32)})[0][0]
+def check_mel(runner):
+    opts = options()
+    bank = knf.MelBanks(opts.mel_opts, opts.frame_opts)
+    ref = bank.get_matrix()
+    # Test the reference on isolated FFT bins. A windowed sinusoid would also
+    # excite neighboring bins, so it cannot establish the Nyquist weight alone.
+    if ref.shape != (80, 257) or np.any(ref[:, 256]) or ref[-1, 255] <= 0:
+        raise SystemExit("Unexpected Kaldi mel filter endpoints")
+    impulse = np.zeros(257, np.float32)
+    impulse[256] = 1
+    if np.any(bank.compute(impulse)):
+        raise SystemExit("Nyquist-only power changed Kaldi mel energies")
+    impulse[256], impulse[255] = 0, 1
+    if not bank.compute(impulse)[-1] > 0:
+        raise SystemExit("Kaldi ignored the adjacent FFT bin")
+    raw = subprocess.check_output([runner, "--mel"])
+    c = np.frombuffer(raw, np.float64).reshape(80, 256)
+    diff = np.abs(c - ref[:, :256]).max()
+    print(f"Kaldi bin 256 all zero, last band bin 255 {ref[-1, 255]:.8f}, max filter difference {diff:.2e}")
+    if not diff < 2e-5:
+        raise SystemExit("C and Kaldi mel filters differ")
 
-worst = 0.0; ok = True
-print(f"{'signal':18} {'frames':>6} {'max|d|':>9} {'mean|d|':>9} {'cos emb':>10}")
-for name, x in sigs.items():
-    pcm = np.round(x).astype(np.int16)
-    raw = f"{TMP}/{name}.s16"; out = f"{TMP}/{name}.f32"
-    pcm.tofile(raw)
-    nf = int(subprocess.check_output([BIN, raw, out]).decode().strip())
-    c = np.fromfile(out, dtype=np.float32).reshape(nf, 80)
-    r = ref_fbank(pcm)
-    if r.shape != c.shape:
-        print(name, "A DIFFERENT NUMBER OF FRAMES", r.shape, c.shape); ok = False; continue
-    d = np.abs(r - c)
-    if name == "silence_1s":
-        cs = float("nan")
-    else:
-        a, b = emb(r), emb(c)
-        cs = float(a @ b / np.linalg.norm(a) / np.linalg.norm(b))
-    print(f"{name:18} {nf:5d} {d.max():9.2e} {d.mean():9.2e} {cs:10.7f}")
-    worst = max(worst, d.max())
-    if d.max() > 1e-3 or (cs == cs and cs < 0.99999): ok = False
-print("LARGEST DIFFERENCE:", f"{worst:.2e}", "-> OK" if ok else "-> PROBLEM")
-sys.exit(0 if ok else 1)
+
+def embedding(sess, features):
+    x = features - features.mean(0, keepdims=True)
+    return sess.run(None, {"feats": x[None]})[0][0]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("runner")
+    ap.add_argument("--onnx", default=os.environ.get("ONNX"))
+    args = ap.parse_args()
+    check_mel(args.runner)
+    sess = session(args.onnx) if args.onnx else None
+    with TemporaryDirectory() as tmp:
+        raw, out = Path(tmp) / "in.s16", Path(tmp) / "out.f32"
+        for name, signal in sigs.items():
+            pcm = np.round(signal).astype(np.int16)
+            pcm.tofile(raw)
+            nf = int(subprocess.check_output([args.runner, raw, out]))
+            c = np.fromfile(out, dtype=np.float32).reshape(nf, 80)
+            ref = fbank(pcm, cmn=False)
+            if ref.shape != c.shape:
+                raise SystemExit(f"{name}: different frame counts {ref.shape}, {c.shape}")
+            diff = np.abs(ref - c)
+            print(f"{name:18} {nf} frames, max {diff.max():.2e}, mean {diff.mean():.2e}", end="")
+            if not diff.max() <= 1e-3:
+                raise SystemExit(f"{name}: log mel error exceeds tolerance")
+            if sess is not None and name != "silence_1s":
+                a, b = embedding(sess, ref), embedding(sess, c)
+                cos = a @ b / (np.linalg.norm(a) * np.linalg.norm(b))
+                print(f", embedding cosine {cos:.7f}", end="")
+                if not cos >= 0.99999:
+                    raise SystemExit(f"{name}: embedding mismatch")
+            print()
+
+
+if __name__ == "__main__":
+    main()

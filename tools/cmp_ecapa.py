@@ -1,49 +1,76 @@
-"""cmp_ecapa.py runner model.spk - the whole C chain (fbank+CMN+ECAPA) against onnxruntime (knf fbank + ONNX)."""
-import sys, glob, os, subprocess, itertools
-import numpy as np, onnxruntime as ort, kaldi_native_fbank as knf
+"""Compare the C fbank + CMN + ECAPA pipeline with Kaldi features and the original ONNX."""
+import argparse
+import itertools
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 
-run, spk = sys.argv[1], sys.argv[2]
-limit = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-ONNX = "/root/spk/models/wespeaker-voxceleb-ecapa-tdnn512/voxceleb_ECAPA512.onnx"
-files = sorted(glob.glob("/root/spk/data/ls_eval/*.s16"))
-if limit: files = files[::max(1, len(files) // limit)][:limit]
-labels = [int(os.path.basename(f).split("_")[0]) for f in files]
-os.makedirs("/tmp/spk_crop", exist_ok=True)
-crops = []
-for f in files:
-    p = np.fromfile(f, np.int16); s = max(0, len(p) // 2 - 16000)
-    c = f"/tmp/spk_crop/{os.path.basename(f)}"; p[s:s + 32000].tofile(c); crops.append(c)
+import numpy as np
+from reference import DATA, SR, clips, fbank, session
 
-def fb(p):
-    o = knf.FbankOptions(); o.frame_opts.samp_freq = 16000; o.frame_opts.dither = 0.0
-    o.frame_opts.window_type = "hamming"; o.mel_opts.num_bins = 80
-    k = knf.OnlineFbank(o); k.accept_waveform(16000, p.astype(np.float32).tolist()); k.input_finished()
-    x = np.array([k.get_frame(i) for i in range(k.num_frames_ready)], np.float32)
-    return x - x.mean(0, keepdims=True)
 
-sess = ort.InferenceSession(ONNX, providers=["CPUExecutionProvider"])
-def ref(fs): return np.stack([sess.run(None, {"feats": fb(np.fromfile(f, np.int16))[None]})[0][0] for f in fs])
-def cemb(fs, tag):
-    out = subprocess.check_output([run, spk, f"/tmp/spk_{tag}.f32"] + fs).decode().strip()
-    print(f"  [{tag}] {out}")
-    return np.fromfile(f"/tmp/spk_{tag}.f32", np.float32).reshape(len(fs), 192)
-def norm(E): return E / np.linalg.norm(E, axis=1, keepdims=True)
-def eer(E):
-    t, n = [], []
-    for i, j in itertools.combinations(range(len(E)), 2): (t if labels[i] == labels[j] else n).append(float(E[i] @ E[j]))
-    t, n = np.array(t), np.array(n)
-    for th in np.sort(np.concatenate([t, n])):
-        fr, fa = (t < th).mean(), (n >= th).mean()
-        if fr >= fa: return (fr + fa) / 2 * 100
+def eer(embeddings, labels):
+    target, other = [], []
+    for i, j in itertools.combinations(range(len(labels)), 2):
+        scores = target if labels[i] == labels[j] else other
+        scores.append(float(embeddings[i] @ embeddings[j]))
+    target, other = np.array(target), np.array(other)
+    for th in np.sort(np.concatenate([target, other])):
+        fr, fa = (target < th).mean(), (other >= th).mean()
+        if fr >= fa:
+            return (fr + fa) / 2 * 100
     return 0.0
 
-ok = True
-sets = [("2s", crops)] if os.environ.get("SPK_ONLY_CROP") else [("whole", files), ("2s", crops)]
-for tag, fs in sets:
-    R, C = norm(ref(fs)), norm(cemb(fs, tag))
-    cs = (R * C).sum(1)
-    print(f"{tag:5}: {len(fs)} files, cos C/ORT min {cs.min():.6f} mean {cs.mean():.6f}", end="")
-    if len(set(labels)) > 1: print(f" | EER ORT {eer(R):.2f}% C {eer(C):.2f}%")
-    else: print()
-    ok &= cs.min() > 0.999
-print("-> OK (target > 0.999)" if ok else "-> PROBLEM"); sys.exit(0 if ok else 1)
+
+def norm(e):
+    return e / np.linalg.norm(e, axis=1, keepdims=True)
+
+
+def compare(tag, files, args, sess, tmp):
+    output = tmp / f"{tag}.f32"
+    subprocess.run([args.runner, args.spk, output, *files], check=True)
+    c = norm(np.fromfile(output, np.float32).reshape(len(files), 192))
+    ref = norm(np.stack([sess.run(None, {"feats": fbank(np.fromfile(f, np.int16))[None]})[0][0]
+                         for f in files]))
+    cos = (ref * c).sum(1)
+    print(f"{tag}: {len(files)} clips, cos C/ORT min {cos.min():.7f} mean {cos.mean():.7f}")
+    labels = [f.name.split("_")[0] for f in files]
+    if 1 < len(set(labels)) < len(files):
+        print(f"EER ORT {eer(ref, labels):.2f}% C {eer(c, labels):.2f}%")
+    for path, score in zip(files, cos):
+        if not score > 0.999:
+            raise SystemExit(f"{tag} {path}: cosine {score} must exceed 0.999")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("runner")
+    ap.add_argument("spk")
+    ap.add_argument("limit", nargs="?", type=int, default=0)
+    ap.add_argument("--onnx", default=os.environ.get("ONNX"))
+    ap.add_argument("--data", default=DATA)
+    args = ap.parse_args()
+    if not args.onnx:
+        ap.error("provide --onnx or set ONNX")
+    files = clips(args.data)
+    if args.limit > 0:
+        files = files[::max(1, len(files) // args.limit)][:args.limit]
+    sess = session(args.onnx)
+    with TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        if not os.environ.get("SPK_ONLY_CROP"):
+            compare("whole", files, args, sess, tmp)
+        crops = []
+        for f in files:
+            pcm = np.fromfile(f, np.int16)
+            start = max(0, len(pcm) // 2 - SR)
+            crop = tmp / f.name
+            pcm[start:start + 2 * SR].tofile(crop)
+            crops.append(crop)
+        compare("2s", crops, args, sess, tmp)
+    print("OK (every cosine > 0.999)")
+
+
+if __name__ == "__main__":
+    main()
