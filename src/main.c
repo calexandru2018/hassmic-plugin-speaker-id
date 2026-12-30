@@ -254,9 +254,10 @@ static int migrate_v1(void)
     size_t p = 16; int k = 0;
     float sum[ECAPA_EMB];
     for (uint32_t i = 0; i < h[3]; i++) {
-        if (p + 1 > len) break;
+        /* a truncated legacy record is corrupt: drop the lot and start empty (keep OLD_KEY for recovery) */
+        if (p + 1 > len) { memset(S.v, 0, sizeof S.v); return 0; }
         uint8_t ln = b[p++];
-        if (p + ln + 2 + 4 * ECAPA_EMB > len) break;
+        if (p + ln + 2 + 4 * ECAPA_EMB > len) { memset(S.v, 0, sizeof S.v); return 0; }
         p += ln;
         uint16_t n; memcpy(&n, b + p, 2); p += 2;
         if (n && k < NV) { memcpy(sum, b + p, sizeof sum); voice_from_center(&S.v[k], sum, n, n); k++; }
@@ -304,7 +305,8 @@ static int load_v3(const uint8_t *b, size_t len)
         struct voice *v = &S.v[i];
         uint32_t vh[4]; memcpy(vh, b + p, 16); p += 16;
         memset(v, 0, sizeof *v);
-        v->learned = vh[0]; v->heard = vh[1]; v->nex = vh[2] > NEX ? NEX : (int)vh[2];
+        if (vh[2] > NEX) return 0;          /* a slot claiming more samples than exist: reject the record */
+        v->learned = vh[0]; v->heard = vh[1]; v->nex = (int)vh[2];
         for (int k = 0; k < NEX; k++) {
             if (k < v->nex) { memcpy(&v->age[k], b + p, 4); q_get(b + p + 4, v->ex[k]); }
             p += 4 + QBYTES;
