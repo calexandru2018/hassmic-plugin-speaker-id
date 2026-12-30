@@ -1,0 +1,2 @@
+# CPython 3.12 on Ubuntu 24.04 x86_64. NumPy comes from Ubuntu.
+kaldi-native-fbank==1.24.0 --hash=sha256:7ed85b42d624f909448a7608b9722f7d5461af402ff6f794c1c8cfcb405c0cf1

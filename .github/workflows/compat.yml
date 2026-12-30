@@ -1,0 +1,54 @@
+# The moving Release channel is tested separately from the pinned SDK in build.yml.
+name: hassmic Release compatibility
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HASSMIC_REPO: Gamer92000/echo-dot-assist
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: plugin
+          persist-credentials: false
+      - name: Resolve Release once
+        id: upstream
+        run: |
+          ref=$(git ls-remote --exit-code "https://github.com/$HASSMIC_REPO.git" refs/heads/release)
+          read -r sha branch <<< "$ref"
+          [[ $sha =~ ^[0-9a-f]{40}$ && $branch == refs/heads/release ]]
+          echo "Testing hassmic Release $sha"
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ env.HASSMIC_REPO }}
+          ref: ${{ steps.upstream.outputs.commit }}
+          path: echo-dot-assist
+          persist-credentials: false
+      - name: Compiler
+        working-directory: plugin
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes -r .github/zig.txt
+          echo "PLUGIN_CC=$RUNNER_TEMP/zig/bin/python -m ziglang cc -target arm-linux-musleabihf -mcpu=cortex_a7" >> "$GITHUB_ENV"
+      - name: Build and test even on SDK drift
+        working-directory: plugin
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user python3-numpy
+          drift=0
+          tools/sync.sh --check ../echo-dot-assist || drift=$?
+          if [ "$drift" != 0 ]; then
+            echo "::error::Release SDK differs from sdk/; review the reported changes"
+          fi
+          tools/sync.sh ../echo-dot-assist
+          make test PY=/usr/bin/python3
+          exit "$drift"

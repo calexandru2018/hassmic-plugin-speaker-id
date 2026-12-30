@@ -5,6 +5,9 @@
 #   make host            build/speaker-id-host: the same plugin for the PC (tests)
 #   make test            the plugin against a stand-in hassmic (tools/broker_test.py, tests/data/), on the PC and as
 #                        the ARM program under qemu-arm
+#   make sandbox         native broker under the real seccomp filter (Linux x86_64)
+#   make test-arm-traced ARM suite with the hassmic syscall judge
+#   make no-private-data scan tracked paths and text for private data
 #   make release-test    the release's packing (tools/release.sh, as release.yml runs it) with a throwaway key, and the
 #                        workflows read as data (tools/workflow_test.py, tools/workflow_breaks.py)
 #   make index-check     the plugin index's checks on the package and the entry a pull request there would add
@@ -77,11 +80,47 @@ build/correctness: $(CHECK_SRC) src/main.c $(HDR)
 	$(if $(PLUGIN_CC),,$(error no musl toolchain: install zig, or set PLUGIN_CC))
 	$(PLUGIN_CC) $(CFLAGS) $(CHECK_SRC) -lm -o $@
 
-test: build/$(ID)-host build/$(ID) build/correctness-host build/correctness models/ecapa512_fp16.spk
-	build/correctness-host models/ecapa512_fp16.spk
-	$(QEMU) build/correctness models/ecapa512_fp16.spk
-	$(PY) tools/broker_test.py build/$(ID)-host models/ecapa512_fp16.spk
-	$(PY) tools/broker_test.py build/$(ID) models/ecapa512_fp16.spk --qemu $(QEMU)
+test: test-pc test-arm
+
+test-pc: build/$(ID)-host build/correctness-host $(SPK)
+	build/correctness-host $(SPK)
+	$(PY) tools/broker_test.py build/$(ID)-host $(SPK)
+
+test-arm: build/$(ID) build/correctness $(SPK)
+	$(QEMU) build/correctness $(SPK)
+	$(PY) tools/broker_test.py build/$(ID) $(SPK) --qemu $(QEMU) $(ARM_FLAGS)
+
+# The generator/judge lives outside upstream sdk/. Verify it before execution,
+# including on a cached build or when supplied from a local hassmic checkout.
+FILTER_SHA := 84c23c13f4e9e7c79cf202f3f6fa87b1ab30d91e2a3acf95a1981c4cca2bb8cf
+FILTER_URL := https://raw.githubusercontent.com/Gamer92000/echo-dot-assist/$(shell awk '/^hassmic /{print $$2}' sdk/VERSION)/tools/mkfilter.py
+
+build/mkfilter.py: sdk/VERSION
+	@mkdir -p build
+	curl -fsSL "$(FILTER_URL)" -o $@.tmp
+	echo "$(FILTER_SHA)  $@.tmp" | sha256sum -c -
+	mv $@.tmp $@
+
+filter-check: build/mkfilter.py
+	echo "$(FILTER_SHA)  $<" | sha256sum -c -
+
+build/plugfilter.h: build/mkfilter.py sdk/filter.def | filter-check
+	$(PY) $< sdk/filter.def $@
+
+build/sandbox: tests/sandbox.c build/plugfilter.h
+	$(HOST_CC) -O2 -Wall -Wextra -Ibuild $< -o $@
+
+sandbox: build/sandbox build/$(ID)-host $(SPK)
+	@ulimit -c 0; $(PY) -c 'import signal, subprocess, sys; sys.exit(subprocess.call(["build/sandbox", "--probe"]) != -signal.SIGSYS)'
+	$(PY) tools/broker_test.py build/$(ID)-host $(SPK) --launcher build/sandbox
+
+test-arm-traced: filter-check
+	$(PY) tools/arm_trace.py
+	$(MAKE) test-arm ARM_FLAGS=--judge
+
+no-private-data:
+	$(PY) tools/private_data_test.py
+	$(PY) tools/private_data.py
 
 # tools/release.sh as the release workflow runs it, with a throwaway key, and its refusals (tools/release_test.py);
 # the workflows read as data (tools/workflow_test.py) and that test against broken copies of them (tools/workflow_breaks.py)
@@ -127,4 +166,4 @@ parity: model-repro build/test_model build/test_fbank build/test_ecapa
 clean:
 	rm -rf build
 
-.PHONY: all host key test release-test index-check sync drift model model-repro parity-offline parity clean
+.PHONY: all host key test test-pc test-arm test-arm-traced filter-check sandbox no-private-data release-test index-check sync drift model model-repro parity-offline parity clean

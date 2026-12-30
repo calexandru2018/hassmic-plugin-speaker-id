@@ -2,7 +2,7 @@
 """tools/workflow_test.py against broken copies of what it reads: each break below has to fail it with the FAIL line
 it names, and the tree as it is has to pass (a test of the test: a check taken out of workflow_test.py, or one that
 stopped holding, fails here; the reviews of 6bca341 and 032e15c broke the workflows so by hand).  Each break is one
-change of a file the test reads (release.yml, build.yml, .github/zig.txt, .github/rust.txt, tools/rustpin.sh,
+change of a file the test reads (release.yml, build.yml, compat.yml, .github/parity.txt, .github/zig.txt, .github/rust.txt, tools/rustpin.sh,
 rust/rust-toolchain.toml, the test's own copy of the index's reader), made in a copy of those files in a folder of its own, where the copied test
 runs; INDEX names a stand-in index (its tools/workflow.py the test as it is here), so that the reader's check runs
 whether or not hassmic-plugins is beside this tree.
@@ -26,9 +26,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 TEST = os.path.join("tools", "workflow_test.py")
 REL, BLD = os.path.join(".github", "workflows", "release.yml"), os.path.join(".github", "workflows", "build.yml")
+COMPAT = ".github/workflows/compat.yml"
 # what workflow_test.py reads of the tree
 FILES = [TEST, os.path.join("tools", "rustpin.sh"), "manifest.json", os.path.join("rust", "rust-toolchain.toml"),
-         os.path.join(".github", "zig.txt"), os.path.join(".github", "rust.txt"), REL, BLD]
+         os.path.join(".github", "zig.txt"), os.path.join(".github", "rust.txt"), REL, BLD, COMPAT, ".github/parity.txt"]
 failed = False
 
 
@@ -86,6 +87,29 @@ PKG_SHA = '          [[ $sha =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the build 
 RUST_STEP = '          rust=$(tools/rustpin.sh "$RUNNER_TEMP/rust")\n          PATH=$rust:$PATH make'
 # name: (the words of the FAIL line it has to give, as the check(...) that gives it writes them; the change)
 breaks = {
+    # Each named check, the handoff of the digest, and the independent Release job.
+    "CI: only main": ("build triggers on every branch and PR", B("branches: ['**']", "branches: [main]")),
+    "CI: extra job": ("exactly eight CI jobs", B("jobs:\n", "jobs:\n  spare:\n    runs-on: ubuntu-24.04\n")),
+    "CI: skip double build": ("required CI job matches step for step", B("make -C ../again", "echo -C ../again")),
+    "CI: skip byte comparison": ("required CI job matches step for step", B('= "$(cat "build/$ID.sha256")"', '!= "$(cat "build/$ID.sha256")"')),
+    "CI: skip PC": ("required CI job matches step for step", B("make test-pc", "make host")),
+    "CI: ARM without guest trace": ("required CI job matches step for step", B("make test-arm-traced", "make test-arm")),
+    "CI: ARM digest not compared": ("required CI job matches step for step", B("sha256sum --check -", "cat")),
+    "CI: parity skipped": ("required CI job matches step for step", B("make parity-offline", "echo skipped")),
+    "CI: parity wheel changed": ("offline parity pins the Kaldi wheel", F(".github/parity.txt", "1.24.0", "1.25.0")),
+    "CI: sandbox skipped": ("required CI job matches step for step", B("make sandbox", "make test-pc")),
+    "CI: privacy skipped": ("required CI job matches step for step", B("make no-private-data", "true")),
+    "CI: no SDK comparison": ("required CI job matches step for step", B("tools/sync.sh --check", "echo --check")),
+    "CI: bypass packing": ("required CI job matches step for step", B("run: make release-test", "run: echo make release-test")),
+    "compat: no cron": ("weekly and manual Release compatibility", F(COMPAT, "  schedule:\n    - cron: '17 5 * * 1'\n", "")),
+    "compat: no dispatch": ("weekly and manual Release compatibility", F(COMPAT, "  workflow_dispatch:\n", "")),
+    "compat: beta": ("weekly and manual Release compatibility", F(COMPAT, "refs/heads/release", "refs/heads/main")),
+    "compat: moving ref": ("weekly and manual Release compatibility", F(COMPAT, "${{ steps.upstream.outputs.commit }}", "release")),
+    "compat: pinned SDK left in place": ("weekly and manual Release compatibility", F(COMPAT, "tools/sync.sh ../echo-dot-assist", "true")),
+    "compat: no broker tests": ("weekly and manual Release compatibility", F(COMPAT, "make test", "make host")),
+    "compat: drift ignored": ("weekly and manual Release compatibility", F(COMPAT, 'exit "$drift"', "exit 0")),
+    "compat: write permissions": ("weekly and manual Release compatibility", F(COMPAT, "contents: read", "contents: write")),
+    "compat: floating checkout": ("every action by the one commit ACTIONS names", F(COMPAT, CHECKOUT, "actions/checkout@v7")),
     # release.yml as a whole
     "release: env for all jobs": ("nothing for all jobs", R("permissions:\n  contents: read\n\njobs:", "permissions:\n  contents: read\n\nenv:\n  X: y\n\njobs:")),
     "release: a second tag pattern": ("release.yml runs for a tag v* and nothing else", R("    tags: ['v*']\n", "    tags: ['v*', 'x*']\n")),
@@ -185,14 +209,14 @@ breaks = {
     "release: the Package step's SHA-256 check ends well": ("in checked/: fails, a status not 0", R(PKG_SHA, PKG_SHA.replace("exit 1;", "exit 0;"))),
     "release: a path named before the SHA-256 check": ("no package's path as its output", R(PKG_SHA, '          echo "path=early" >> "$GITHUB_OUTPUT"\n' + PKG_SHA)),
     "build: a second Compiler step": ("the build job has one Compiler step",
-                                      B("      - name: The release's packing\n", "      - name: Compiler\n        run: true\n      - name: The release's packing\n")),
+                                      B("      - name: Build, twice\n", "      - name: Compiler\n        run: true\n      - name: Build, twice\n")),
     "build: the Compiler step with an if:": ("the build job's Compiler step is its name and its run",
                                              B("      - name: Compiler\n        run: |\n", "      - name: Compiler\n        if: true\n        run: |\n")),
     "zig.txt: a second package": (".github/zig.txt pins one package",
                                   F(os.path.join(".github", "zig.txt"), "ziglang==", "ziglang==0.13.0 --hash=sha256:" + "0" * 64 + "\nziglang==")),
-    "build: another pip install": ("pip installs in the build job and the release job alone",
+    "build: another pip install": ("pip installs only for the pinned compilers",
                                    B("      - name: The release's packing\n", "      - run: pip install x\n      - name: The release's packing\n")),
-    "build: zig.txt's install with more after it": ("every pip install is --require-hashes -r .github/zig.txt",
+    "build: zig.txt's install with more after it": ("every pip install uses its exact hashed requirements",
                                                     B("install --require-hashes -r .github/zig.txt\n", "install --require-hashes -r .github/zig.txt --pre\n")),
     "build: the zig Compiler step with a line of its own": ("every step that names PLUGIN_CC is a zig Compiler step",
                                                             B('-mcpu=cortex_a7" >> "$GITHUB_ENV"\n', '-mcpu=cortex_a7" >> "$GITHUB_ENV"\n          echo more\n')),
@@ -213,7 +237,7 @@ breaks = {
                                         "        with:\n          name: x\n          path: dist\n      - name: Attest and publish (dry run)\n")),
     "build: a uses: line inside a run block": ("every `uses:` line of the workflows read as a uses",
                                                B("          cp -r . ../again && make -C ../again clean ", "          uses: x\n          cp -r . ../again && make -C ../again clean ")),
-    "build: run for a tag's push": ("build.yml runs for no tag's push", B("    branches: [main]\n", "    branches: [main]\n    tags: ['v*']\n")),
+    "build: run for a tag's push": ("build.yml runs for no tag's push", B("    branches: ['**']\n", "    branches: ['**']\n    tags: ['v*']\n")),
     "build: a job named release": ("build.yml has no release job",
                                    B("  test:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n", "  release:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n")),
     "build: an attestation": ("nothing in build.yml attests",

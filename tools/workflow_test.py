@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The release workflow (.github/workflows/release.yml) and CI (build.yml) read as data (a reader of the YAML they
+"""The release workflow (.github/workflows/release.yml) and CI (build.yml, compat.yml) read as data (a reader of the YAML they
 are written in: mappings, lists, block texts; no YAML library in Python's standard one; the plugin index's own
 reader, hassmic-plugins' tools/workflow.py, strict where a YAML parser could read otherwise, and held to that text
 where the index's tree is beside this one): a tag releases only
@@ -13,7 +13,8 @@ sdk/VERSION that is not one (each has to fail); every action by the one commit A
 is the workflow release.yml calls (workflow_call), attests and releases nothing itself, never says `secrets`, names
 no environment, goes on past no failure, runs the release's packing test, has the release job's compiler, uploads the
 one artifact and keeps no cache, and checks hassmic out at sdk/VERSION's commit (a step of a name, an id and its run
-alone).  This is the author's own check: the plugin index holds every release to its own (the attestation, every
+alone). The weekly compatibility workflow alone checks the moving Release channel.
+This is the author's own check: the plugin index holds every release to its own (the attestation, every
 action's commit the action's own repository's), whatever this test says.  Run by `make release-test`."""
 import base64, hashlib, json, os, re, subprocess, sys, tempfile
 
@@ -192,6 +193,7 @@ def load(name):
 
 rtext, rel = load("release.yml")
 btext, bld = load("build.yml")
+ctext, compat = load("compat.yml")
 on = rel.get("on") or {}
 check(set(rel) == {"name", "on", "permissions", "jobs"},
       f"release.yml has a name, its trigger, its permissions and its jobs, nothing for all jobs (no env, no defaults: a shell of its own): {sorted(rel)}")
@@ -386,13 +388,18 @@ if rcomp == COMPILER or os.path.exists(os.path.join(ROOT, ".github", "zig.txt"))
     pins = [x for x in zigtxt.splitlines() if x.strip() and not x.startswith("#")]
     pips = re.findall(r"pip\b[^\n]*\binstall\b[^\n]*", "\n".join(str(x.get("run", "")) for x in allsteps))
     named = [x for x in allsteps if "PLUGIN_CC" in str(x)]
-    zig = 2 if rcomp == COMPILER else 0
+    zig = 4 if rcomp == COMPILER else 0
     check(len(pins) == 1, f".github/zig.txt pins one package, zig: {pins}")
     check(re.fullmatch(r"ziglang==[0-9.]+ --hash=sha256:[0-9a-f]{64}", pins[0] if pins else "") is not None,
           f"zig only as .github/zig.txt names it, by its version and its SHA-256: {pins[:1]}")
-    check(len(pips) == zig, f"pip installs in the build job and the release job alone, where zig is their compiler: {pips}")
-    check(all(x.endswith("install --require-hashes -r .github/zig.txt") for x in pips),
-          f"every pip install is --require-hashes -r .github/zig.txt, nothing after it: {pips}")
+    check(len(pips) == zig + 1, f"pip installs only for the pinned compilers and offline parity: {pips}")
+    check(sorted(pips) == sorted(['pip" install --require-hashes -r .github/zig.txt'] * zig +
+                                  ['pip" install --require-hashes --only-binary=:all: --no-deps -r .github/parity.txt']),
+          f"every pip install uses its exact hashed requirements: {pips}")
+    with open(os.path.join(ROOT, ".github", "parity.txt")) as f:
+        parity_pins = [x.strip() for x in f if x.strip() and not x.startswith("#")]
+    check(parity_pins == ["kaldi-native-fbank==1.24.0 --hash=sha256:7ed85b42d624f909448a7608b9722f7d5461af402ff6f794c1c8cfcb405c0cf1"],
+          "offline parity pins the Kaldi wheel by version and hash")
     check(len(named) == zig, f"no other step names PLUGIN_CC than the zig Compiler steps ({len(named)})")
     check(all(x.get("run") == COMPILER for x in named), "every step that names PLUGIN_CC is a zig Compiler step, as written here")
 # Rust: only as .github/rust.txt pins it, every file by its SHA-256 from static.rust-lang.org, the version
@@ -458,8 +465,8 @@ def uses_of(v):
     if isinstance(v, dict):
         return ([v["uses"]] if "uses" in v else []) + [u for x in v.values() for u in uses_of(x)]
     return [u for x in v for u in uses_of(x)] if isinstance(v, list) else []
-uses = uses_of(rel) + uses_of(bld)
-said = len(re.findall(r"^\s*(?:-\s+)?uses:", rtext + "\n" + btext, re.M))
+uses = uses_of(rel) + uses_of(bld) + uses_of(compat)
+said = len(re.findall(r"^\s*(?:-\s+)?uses:", rtext + "\n" + btext + "\n" + ctext, re.M))
 # (an empty list passes neither: the release job's allow-list above has its actions)
 check(said == len(uses), f"every `uses:` line of the workflows read as a uses ({said} lines, {len(uses)} read)")
 check(all(u == "./.github/workflows/build.yml" or u in {f"{a}@{c}" for a, c in ACTIONS.items()} for u in uses),
@@ -516,5 +523,92 @@ for what, version, ok in (("a commit", f"scopes core 1\nhassmic {C40}\n", C40), 
         else:
             check(run.returncode != 0, f"\"Which hassmic\", sdk/VERSION with {what}: the step fails, a status not 0 ({run.returncode})")
             check("commit=" not in said, f"\"Which hassmic\", sdk/VERSION with {what}: no commit named ({said!r})")
+
+# An exact job description also rejects skipped checks, reordered commands and
+# extra inputs. Only the digest of the program crosses into the ARM job.
+CO = {"uses": "actions/checkout@" + ACTIONS["actions/checkout"]}
+CC = {"name": "Compiler", "run": COMPILER}
+ID_STEP = {"name": "The plugin's id", "run": '''echo "ID=$(python3 -c 'import json; print(json.load(open("manifest.json"))["id"])')" >> "$GITHUB_ENV"'''}
+APT = "sudo apt-get update && sudo apt-get install -y --no-install-recommends "
+NUMPY = APT + "python3-numpy"
+QEMU = APT + "qemu-user python3-numpy"
+HASSMIC = {"HASSMIC_REPO": "Gamer92000/echo-dot-assist"}
+UPSTREAM = {"repository": "${{ env.HASSMIC_REPO }}", "path": "echo-dot-assist"}
+DOUBLE = '''set -o pipefail
+make "build/$ID"
+cp -r . ../again && make -C ../again clean "build/$ID"
+sha256sum "build/$ID" | cut -d' ' -f1 > "build/$ID.sha256"
+[ "$(sha256sum "../again/build/$ID" | cut -d' ' -f1)" = "$(cat "build/$ID.sha256")" ] ||
+    { echo "::error::the program is not the same when built again in another folder"; exit 1; }
+echo "sha256=$(cat "build/$ID.sha256")" >> "$GITHUB_OUTPUT"'''
+ARM = QEMU + '''
+make test-arm-traced PY=/usr/bin/python3
+[[ $EXPECTED =~ ^[0-9a-f]{64}$ ]]
+echo "$EXPECTED  build/$ID" | sha256sum --check -'''
+PARITY = NUMPY + ''' python3-venv
+/usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/parity"
+"$RUNNER_TEMP/parity/bin/pip" install --require-hashes --only-binary=:all: --no-deps -r .github/parity.txt
+make parity-offline PY="$RUNNER_TEMP/parity/bin/python"'''
+WHICH = r'''c=$(sed -n 's/^hassmic \([0-9a-f]\{40\}\).*/\1/p' plugin/sdk/VERSION)
+[[ $c =~ ^[0-9a-f]{40}$ ]] || { echo "::error::plugin/sdk/VERSION names no commit of hassmic (${c:-none}): run tools/sync.sh with a hassmic that is a git tree"; exit 1; }
+echo "commit=$c" >> "$GITHUB_OUTPUT"'''
+
+
+def job(name, minutes, steps, **extra):
+    return {"runs-on": "ubuntu-24.04", "timeout-minutes": str(minutes), "name": name, "steps": steps, **extra}
+
+
+CI = {
+    "build": job("build-twice", 20, [
+        CO, ID_STEP, CC, {"name": "Build, twice", "id": "twice", "run": DOUBLE},
+        {"uses": "actions/upload-artifact@" + ACTIONS["actions/upload-artifact"],
+         "with": {"name": "program", "path": "build/${{ env.ID }}\nbuild/${{ env.ID }}.sha256"}}],
+        outputs={"sha256": "${{ steps.twice.outputs.sha256 }}"}),
+    "test": job("test-PC", 30, [CO, {"name": "Test", "run": NUMPY + "\nmake test-pc PY=/usr/bin/python3"}]),
+    "arm": job("test-ARM", 60, [CO, ID_STEP, CC, {"name": "Test ARM under QEMU and judge guest syscalls",
+               "env": {"EXPECTED": "${{ needs.build.outputs.sha256 }}"}, "run": ARM}], needs="build"),
+    "parity": job("parity", 10, [CO, {"name": "Offline model and fbank parity", "run": PARITY}]),
+    "sandbox": job("sandbox", 10, [CO, {"name": "Native seccomp broker", "run": NUMPY + "\nmake sandbox PY=/usr/bin/python3"}]),
+    "no-private-data": job("no-private-data", 10, [CO, {"run": "make no-private-data"}]),
+    "release-test": job("release-test", 20, [CO, CC, {"name": "The release's packing", "run": "make release-test"}]),
+    "sdk": job("sdk-pin", 10, [
+        {**CO, "with": {"path": "plugin"}}, {"name": "Which hassmic", "id": "hassmic", "run": WHICH},
+        {**CO, "with": {**UPSTREAM, "ref": "${{ steps.hassmic.outputs.commit }}"}},
+        {"name": "The SDK is that hassmic's", "working-directory": "plugin", "run": "tools/sync.sh --check ../echo-dot-assist"}]),
+}
+triggers = {"push": {"branches": ["**"]}, "pull_request": None, "workflow_dispatch": None, "workflow_call": None}
+check({k: v for k, v in bld.items() if k != "jobs"} ==
+      {"name": "build", "on": triggers, "permissions": {"contents": "read"}, "env": HASSMIC},
+      "build triggers on every branch and PR, read only")
+check(set(bld.get("jobs", {})) == set(CI), "exactly eight CI jobs")
+for key, wanted in CI.items():
+    diff = unlike(bld.get("jobs", {}).get(key), wanted, key)
+    check(not diff, f"required CI job matches step for step ({key}): {diff}")
+
+RESOLVE = '''ref=$(git ls-remote --exit-code "https://github.com/$HASSMIC_REPO.git" refs/heads/release)
+read -r sha branch <<< "$ref"
+[[ $sha =~ ^[0-9a-f]{40}$ && $branch == refs/heads/release ]]
+echo "Testing hassmic Release $sha"
+echo "commit=$sha" >> "$GITHUB_OUTPUT"'''
+DRIFT = QEMU + '''
+drift=0
+tools/sync.sh --check ../echo-dot-assist || drift=$?
+if [ "$drift" != 0 ]; then
+  echo "::error::Release SDK differs from sdk/; review the reported changes"
+fi
+tools/sync.sh ../echo-dot-assist
+make test PY=/usr/bin/python3
+exit "$drift"'''
+COMPAT = {"name": "hassmic Release compatibility", "permissions": {"contents": "read"}, "env": HASSMIC,
+          "on": {"schedule": [{"cron": "17 5 * * 1"}], "workflow_dispatch": None},
+          "jobs": {"compatibility": {"runs-on": "ubuntu-24.04", "timeout-minutes": "60", "steps": [
+              {**CO, "with": {"path": "plugin", "persist-credentials": "false"}},
+              {"name": "Resolve Release once", "id": "upstream", "run": RESOLVE},
+              {**CO, "with": {**UPSTREAM, "ref": "${{ steps.upstream.outputs.commit }}", "persist-credentials": "false"}},
+              {**CC, "working-directory": "plugin"},
+              {"name": "Build and test even on SDK drift", "working-directory": "plugin", "run": DRIFT}]}}}
+diff = unlike(compat, COMPAT, "compat.yml")
+check(not diff, f"weekly and manual Release compatibility job matches step for step: {diff}")
+
 print("workflow: " + ("FAILED" if failed else "all passed"))
 sys.exit(1 if failed else 0)

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """speaker-id against a stand-in broker on a socketpair, written from sdk/PROTOCOL.md (not hassmic itself).
 
-    tools/broker_test.py PROGRAM MODEL.spk [--qemu QEMU] [--quick] [--seconds S] [--data DIR]
+    tools/broker_test.py PROGRAM MODEL.spk [--qemu QEMU [--judge] | --launcher LAUNCHER] [--quick] [--seconds S] [--data DIR]
 
 Voices of LibriSpeech (CC BY 4.0; DIR, default tests/data: <speaker>_<id>.s16, 4 s each) talk to it with no learning
 step: three of them must become Voice 1..3 by themselves, a fourth must stay unknown while the places are taken,
 Forget (two presses) must free a place, the statistics row must count, everything must survive a restart, and the
 stored voices of 0.1 (DIR/v1_profile.f32: a learned voice as 0.1 kept it) and of 0.2/0.3 must be kept."""
-import argparse, array, glob, json, os, re, select, socket, struct, subprocess, sys, time, zlib
+import argparse, array, glob, json, os, re, select, socket, struct, subprocess, sys, tempfile, time, zlib
 import numpy as np
 
 HELLO, WELCOME, CONFIG, READY, STOP, OK, ERR = 1, 2, 4, 5, 8, 10, 11
@@ -24,10 +24,18 @@ def rs(b, at): n, = struct.unpack_from("<H", b, at); return b[at + 2:at + 2 + n]
 
 ap = argparse.ArgumentParser()
 ap.add_argument("program"); ap.add_argument("model")
-ap.add_argument("--qemu"); ap.add_argument("--quick", action="store_true")
+runner = ap.add_mutually_exclusive_group()
+runner.add_argument("--qemu")
+runner.add_argument("--launcher")
+ap.add_argument("--judge", action="store_true", help="judge QEMU guest syscalls against filter.def")
+ap.add_argument("--quick", action="store_true")
 ap.add_argument("--data", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "data"))
 ap.add_argument("--seconds", type=float, default=4.0)
 a = ap.parse_args()
+if a.judge:
+    if not a.qemu:
+        ap.error("--judge needs --qemu")
+    from arm_trace import check_trace
 REQUIRES = list(json.load(open(os.path.join(os.path.dirname(__file__), "..", "manifest.json")))["requires"].items())
 
 def clip(path, sec):
@@ -67,7 +75,12 @@ class Plugin:
         self.store = store; self.states = {}; self.log = []
         self.b, p = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         fd = p.fileno()
-        argv = ([a.qemu] if a.qemu else []) + [a.program]
+        runner = a.qemu or a.launcher
+        argv = [runner] if runner else []
+        if a.judge:
+            self.trace = tempfile.NamedTemporaryFile()
+            argv.extend(["-D", self.trace.name, "-strace"])
+        argv.append(a.program)
         # the plugin's end as its descriptor 3, as the launcher gives it (bash: sh redirects only 0..9)
         self.proc = subprocess.Popen(["bash", "-c", f'exec "$@" 3<&{fd} {fd}<&-', "bash"] + argv, pass_fds=(fd,),
                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -162,7 +175,11 @@ class Plugin:
         except (TimeoutError, EOFError, ConnectionError, OSError): pass
         try: rc = self.proc.wait(5)
         except subprocess.TimeoutExpired: self.proc.kill(); rc = "killed"
-        self.drain_log(); return rc
+        self.drain_log()
+        if a.judge:
+            with self.trace:
+                check_trace(line.decode("ascii", "replace") for line in self.trace)
+        return rc
 
 per = 60 if a.qemu else 15
 sec = a.seconds
