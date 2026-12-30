@@ -334,7 +334,9 @@ static void load(void)
     if (load_v3(b, len)) return;
     if (load_v2(b, len)) { S.model_crc = S.store_crc; mark(); return; }
 bad:
-    memset(S.v, 0, sizeof S.v); S.npool = 0;
+    /* a rejected record may have copied header counters/tick before failing: clear everything, not just voices */
+    memset(S.v, 0, sizeof S.v); S.npool = 0; S.store_crc = 0; S.tick = 0;
+    S.n_total = S.n_known = S.n_unknown = S.n_short = 0;
     hm_log("stored voices unreadable: starting without them");
 }
 
