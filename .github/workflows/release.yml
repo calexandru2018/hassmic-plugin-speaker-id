@@ -1,9 +1,7 @@
-# A tag v<version>: the release.  First the whole of CI (build.yml, called: the program built twice, the Rust build,
-# both on ARM under qemu, the test in hassmic's PC build); then the job "release" builds the program again (it has to
-# be the build job's, byte for byte), packs it and signs the manifest with your author key (tools/release.sh), attests
-# the package (actions/attest-build-provenance: a GitHub artifact attestation, Sigstore, that this repository's
-# workflow, at this commit, on a runner GitHub hosts, built these bytes), and publishes it as the release's asset
-# <id>-<version>.hmp with the attestation's bundle beside it.  The plugin index lists a version only with that
+# A numeric X.Y.Z tag runs the same checks as a pull request. The release job then rebuilds
+# the ARM program, checks its digest, signs the package and attests it before publishing.
+# The primary installer uses X.Y.Z. The index copy uses the manifest's integer version.
+# The plugin index lists a version only with that
 # attestation, verified against its entry (source, commit, the package's SHA-256, a GitHub-hosted runner, and this
 # file, .github/workflows/release.yml, as both the workflow that signed and the one the run was for, started by the
 # push of the tag the release is under): a package uploaded by hand, built anywhere else, attested by another
@@ -38,7 +36,8 @@ name: release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read

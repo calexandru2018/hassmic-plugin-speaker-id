@@ -24,7 +24,7 @@ tree = os.path.join(top, "plugin")
 shutil.copytree(ROOT, tree, symlinks=True, ignore=shutil.ignore_patterns(".git", "build", "target", "secrets", "toolchain", "__pycache__"))
 REPO = "someone/hassmic-plugin-example"
 m = json.load(open(os.path.join(tree, "manifest.json")))
-ID, VERSION = m["id"], m["version"]
+ID, VERSION, TAG = m["id"], m["version"], m["version_name"]
 m["source"] = f"https://github.com/{REPO}"
 open(os.path.join(tree, "manifest.json"), "w").write(json.dumps(m, indent=2) + "\n")
 plugcheck = os.path.join(tree, "sdk", "plugcheck.py")
@@ -34,7 +34,7 @@ for k in ("author", "other"):
 had_pub = os.path.exists(os.path.join(ROOT, "keys", "author.pub"))
 
 
-def release(tag=f"v{VERSION}", repo=REPO, key="author", want=None, pub="author", job=None):
+def release(tag=TAG, repo=REPO, key="author", want=None, pub="author", job=None):
     """tools/release.sh's status, its output, and the package it names"""
     p = os.path.join(tree, "keys", "author.pub")
     if pub:
@@ -49,8 +49,8 @@ def release(tag=f"v{VERSION}", repo=REPO, key="author", want=None, pub="author",
 
 
 rc, pkg, err = release()
-check(rc == 0 and pkg.endswith(f"/{ID}-{VERSION}.hmp") and os.path.isfile(pkg) and os.path.isfile(pkg[:-4] + ".txt"),
-      f"tag v{VERSION}: the package {ID}-{VERSION}.hmp and its description in the release's folder, its path printed last" + ("" if rc == 0 else ": " + err[-400:]))
+check(rc == 0 and pkg.endswith(f"/{ID}-{TAG}.hmp") and os.path.isfile(pkg) and os.path.isfile(pkg[:-4] + ".txt"),
+      f"tag {TAG}: the package {ID}-{TAG}.hmp and its description in the release's folder, its path printed last" + ("" if rc == 0 else ": " + err[-400:]))
 if rc == 0:
     shown = subprocess.run([sys.executable, plugcheck, "show", pkg], capture_output=True, text=True)
     check(shown.returncode == 0, "plugcheck.py show takes it (it fails where the manifest's signature does not hold)")
@@ -61,12 +61,20 @@ if rc == 0:
     check(names == ["manifest.json", "manifest.sig", "plugin", "LICENSE"] and "listing.sig" not in names, f"packed as plugcheck.py packs, no listing (the index adds it): {names}")
     check(man["author_key"] == open(os.path.join(top, "author.pub"), "rb").read().hex() and man["source"] == f"https://github.com/{REPO}",
           "the manifest names the author key keys/author.pub has, and the repository as its source")
+    check(man["version"] == VERSION and man["version_name"] == TAG,
+          "the signed manifest preserves the integer update counter and dotted display version")
+    alias = os.path.join(os.path.dirname(pkg), f"{ID}-{VERSION}.hmp")
+    check(os.path.isfile(alias) and open(alias, "rb").read() == open(pkg, "rb").read(),
+          "the index asset is byte-identical to the installer that receives the attestation")
     sha = hashlib.sha256(prog).hexdigest()
-    rc2, pkg2, err2 = release(want=sha)
+    rc2, pkg2, err2 = release(want=sha, job="release")
     check(rc2 == 0 and open(pkg2, "rb").read() == open(pkg, "rb").read(),
           "given the build job's program by its SHA-256: built again, the same, the same package byte for byte (a reproducible build)" + ("" if rc2 == 0 else ": " + err2[-300:]))
-for what, kw, said in (("a tag that is not the manifest's version", {"tag": f"v{VERSION + 1}"}, "manifest.json says version"),
-                       ("a tag without its v", {"tag": str(VERSION)}, "manifest.json says version"),
+other_tag = TAG.rsplit(".", 1)[0] + "." + str(int(TAG.split(".")[-1]) + 1)
+for what, kw, said in (("another dotted version", {"tag": other_tag}, "manifest.json says version_name"),
+                       ("a prefixed version", {"tag": "v" + TAG}, "manifest.json says version_name"),
+                       ("a legacy tag", {"tag": f"v{VERSION}"}, "manifest.json says version_name"),
+                       ("an integer tag", {"tag": str(VERSION)}, "manifest.json says version_name"),
                        ("another repository than the manifest's source", {"repo": "someone/else"}, "not this repository"),
                        ("a key that is not keys/author.pub's", {"key": "other"}, "not the key of keys/author.pub"),
                        ("no keys/author.pub (the template as it is: make key first)", {"pub": None}, "no keys/author.pub"),
@@ -79,6 +87,18 @@ for what, kw, said in (("a tag that is not the manifest's version", {"tag": f"v{
                        ("no SHA-256 in the release job", {"job": "release"}, "the release job gives")):
     rc, pkg, err = release(**kw)
     check(rc != 0 and said in err and not pkg, f"refused: {what} ({err.strip().splitlines()[-1][:160] if err.strip() else 'no word'})")
+# Matching the tag alone must never allow malformed metadata into package paths.
+for invalid in ("", "1.2", "1.2.3.4", "v1.2.3", "01.2.3", "1.02.3", "1.2.03", "1.2.3-rc1",
+                "1.2.3+build", "1.2.3\n", "../1.2.3", "1.x.3", 123, None):
+    with open(os.path.join(tree, "manifest.json"), "w") as f:
+        json.dump(dict(m, version_name=invalid), f)
+    rc, pkg, err = release(tag=str(invalid))
+    check(rc != 0 and "version_name must be X.Y.Z" in err and not pkg, f"invalid version_name rejected {invalid!r}")
+for invalid in (0, -1, True, 1_000_000_001, "6", "0.5.0"):
+    with open(os.path.join(tree, "manifest.json"), "w") as f:
+        json.dump(dict(m, version=invalid), f)
+    rc, pkg, err = release()
+    check(rc != 0 and "version must be an integer" in err and not pkg, f"invalid update counter rejected {invalid!r}")
 check(os.path.exists(os.path.join(ROOT, "keys", "author.pub")) == had_pub, "(this tree's own keys/ untouched)")
 print("release: " + ("FAILED" if failed else "all passed"))
 sys.exit(1 if failed else 0)

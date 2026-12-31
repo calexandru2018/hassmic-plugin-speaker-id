@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """tools/indexcheck.py's own words, against a stand-in of hassmic-plugins' tools/index.py and tools/attest.py (their
 checks pass whatever they are given, but where told otherwise: what is tested here is what index-check says around
-them): the entry names the release asset of the tag v<version> and the tag's commit; without the tag, HEAD stands
+them): the entry names the release asset of the tag X.Y.Z and the tag's commit; without the tag, HEAD stands
 in and that is said; this tree's build is a preview and said so, the release's own asset (--released) is checked for
 its attestation, with the source, the tag's commit and the package's SHA-256, and a refused one is said; a file git
 does not have counts as a change; outside a git checkout it says so, not "the index would refuse it".  Run by `make
-test`."""
+release-test`."""
 import atexit, hashlib, json, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,7 +57,7 @@ def check(source, commit, workflow):
 ''')
 SRC = "https://github.com/someone/hassmic-plugin-example"
 pkg = os.path.join(top, "p.hmp")
-manifest = {"id": "example", "name": "Example", "version": 1, "author": "a", "author_key": "a" * 64, "source": SRC, "capabilities": {}}
+manifest = {"id": "example", "name": "Example", "version": 1, "version_name": "1.2.3", "author": "a", "author_key": "a" * 64, "source": SRC, "capabilities": {}}
 open(pkg, "w").write(json.dumps(manifest))
 bad = os.path.join(top, "unattested.hmp")
 open(bad, "w").write(json.dumps(dict(manifest, name="unattested")))
@@ -93,21 +93,21 @@ first = git(repo, "rev-parse", "HEAD")
 
 rc, out, entry = run(repo)
 v = (entry.get("versions") or [{}])[0]
-check(rc == 0 and "checks pass" in out and "no tag v1 here yet" in out and v.get("commit") == first
-      and v.get("package") == SRC + "/releases/download/v1/example-1.hmp" and v.get("workflow") == ".github/workflows/release.yml"
-      and "workflow .github/workflows/release.yml" in out and "push of the tag v1" in out,
-      "no tag yet: HEAD stands in for the commit, said; the package is the release asset of the tag v1, the workflow release.yml (printed, and what it means)")
+check(rc == 0 and "checks pass" in out and "no tag 1.2.3 here yet" in out and v.get("commit") == first
+      and v.get("package") == SRC + "/releases/download/1.2.3/example-1.hmp" and v.get("workflow") == ".github/workflows/release.yml"
+      and "workflow .github/workflows/release.yml" in out and "push of the tag 1.2.3" in out,
+      "no tag yet: HEAD stands in for the commit, said; the package is the release asset of the tag 1.2.3, the workflow release.yml (printed, and what it means)")
 check("a preview" in out and "make index-check RELEASED=" in out and not os.path.exists(ATTESTED),
       "this tree's build: said to be a preview, how to check the release's asset instead; no attestation asked for")
-git(repo, "tag", "v1")
+git(repo, "tag", "1.2.3")
 open(os.path.join(repo, "src", "main.c"), "a").write("/* after the tag */\n")
 git(repo, "commit", "-q", "-am", "after")
 rc, out, entry = run(repo, released=True)
 v = (entry.get("versions") or [{}])[0]
 asked = json.load(open(ATTESTED)) if os.path.exists(ATTESTED) else []
 check(rc == 0 and v.get("commit") == first and "no tag" not in out and "a preview" not in out,
-      "the tag v1 here: its commit is the entry's, not HEAD's (a commit after it); the release's asset is no preview")
-check(asked == [pkg, SRC, first, hashlib.sha256(open(pkg, "rb").read()).hexdigest(), ".github/workflows/release.yml", "v1"] and "its attestation holds" in out,
+      "the tag 1.2.3 here: its commit is the entry's, not HEAD's (a commit after it); the release's asset is no preview")
+check(asked == [pkg, SRC, first, hashlib.sha256(open(pkg, "rb").read()).hexdigest(), ".github/workflows/release.yml", "1.2.3"] and "its attestation holds" in out,
       f"the release's asset: its attestation verified as the index does, with the source, the tag's commit, its SHA-256, the workflow and the tag ({asked})")
 pinned = json.load(open(CHECKED)) if os.path.exists(CHECKED) else []
 check(pinned == [SRC, first, ".github/workflows/release.yml"] and "is pinned by a commit of its own repository" in out,

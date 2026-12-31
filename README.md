@@ -21,7 +21,8 @@ The plugin targets hassmic's 32-bit ARM environment. Upstream reported about 0.7
 of processing per second of speech on an Echo Dot 5. Treat that as a rough estimate for
 this fork. Other models may take longer.
 
-1. Get the signed `speaker-id-<version>.hmp` from [this fork's releases](https://github.com/calexandru2018/hassmic-plugin-speaker-id/releases).
+1. Get the signed `speaker-id-X.Y.Z.hmp` (for example, `speaker-id-0.5.0.hmp`) from [this fork's releases](https://github.com/calexandru2018/hassmic-plugin-speaker-id/releases).
+   The integer filename (for example, `speaker-id-6.hmp`) is an identical copy for the hassmic index. Install only one.
    If there is no package yet, wait for a release or [build a private test package](docs/BUILD.md#build-a-private-test-package).
    The CI artifact named `program` is an unpackaged ARM binary.
 2. On the Echo's settings page, open **Plugins**. Enable **Plugins** and **Community plugins**,

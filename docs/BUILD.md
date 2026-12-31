@@ -15,7 +15,7 @@ keydir="$HOME/.config/speaker-id-test"
 mkdir -p -m 700 "$keydir"
 python3 sdk/plugcheck.py keygen "$keydir/author.key" "$keydir/author.pub"
 make -B KEY="$keydir/author.key"
-python3 sdk/plugcheck.py show build/speaker-id-5.hmp
+python3 sdk/plugcheck.py show build/speaker-id-0.5.0.hmp
 ```
 
 Compare the fingerprint printed by `show` with the one displayed on the Echo before
@@ -24,15 +24,21 @@ uses a different signing identity from the published fork. Switching identities 
 a fresh install and may lose stored voices. The repository's `make key` target writes
 `keys/author.pub`, which is already tracked here. The commands above leave it intact.
 
-The package filename uses the integer `version` in [manifest.json](../manifest.json).
-For version 5 it is `speaker-id-5.hmp`. Upload the [model](../models/ecapa512_fp16.spk)
-separately on the plugin card.
+The package filename uses `version_name` in [manifest.json](../manifest.json).
+Upload the [model](../models/ecapa512_fp16.spk) separately on the plugin card.
 
 ## Publishing a release
 
-A branch push runs CI. Only a tag matching `v<version>` starts a release, for example
-`v5` for integer version 5. The displayed `version_name` is separate. Increment the
-integer before distributing an update to an already installed version.
+Use a numeric `X.Y.Z` tag without a prefix, leading zeros or suffixes. The tag must
+match `version_name` exactly. For example, tag `0.5.0` produces **Speaker ID 0.5.0**.
+A branch push only runs CI.
+
+For each release, update both manifest fields and the changelog in a PR.
+
+- `version_name` is the public version shown on the Echo. Increase the patch for
+  fixes, the minor for features and the major for a breaking release.
+- `version` is the integer hassmic checks for updates. Increase it on every
+  release, even for a patch. For example, `0.5.0` uses `6` and `0.5.1` would use `7`.
 
 Before tagging, configure the GitHub **release** environment with the
 `PLUGIN_SIGNING_KEY` environment secret. Its value is the base64 encoding of the
@@ -42,13 +48,16 @@ operations and cannot sign a plugin.
 
 [release.yml](../.github/workflows/release.yml) runs the full checks, rebuilds the ARM
 program and compares its digest with CI. It verifies the tag, repository and public
-key before publishing a signed package and its provenance bundle. Confirm that the
-`.hmp` appeared under Releases before directing users to download it.
+key before publishing the signed installer and its provenance bundle. For `0.5.0`,
+download `speaker-id-0.5.0.hmp`. The [hassmic index](https://github.com/Gamer92000/hassmic-plugins)
+requires the integer in its asset URL, so the release includes a byte-identical
+`speaker-id-6.hmp`. Both files have the same SHA-256 digest and signature.
+Confirm the assets appear under Releases before directing users to download them.
 
 ## Development commands
 
 ```sh
-make            # build/speaker-id-<version>.hmp, signed with secrets/author.key
+make            # build/speaker-id-X.Y.Z.hmp, signed with secrets/author.key
 make host       # build/speaker-id-host: the same plugin for the PC
 make test       # against a stand-in hassmic (tools/broker_test.py), with LibriSpeech voices
 make model      # overwrite models/ecapa512_fp16.spk from WeSpeaker's ONNX

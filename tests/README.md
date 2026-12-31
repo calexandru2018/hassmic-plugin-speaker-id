@@ -22,6 +22,11 @@ network access or ONNX download is needed for the suite.
 - [Model parity checks](../models/SOURCE.md) compare C decoding, Kaldi
   features and ONNX embeddings independently of the broker.
 
+Run `make release-test` to check workflow triggers, sign reproducible packages with
+a throwaway key and verify the dotted installer and index copy are identical.
+It also tests invalid tags and manifest versions, plus the index URL and tag
+used for provenance checks with a stand-in index.
+
 ## V3 and V4 error bound
 
 For a unit embedding with peak absolute component `m`, signed int8 codes

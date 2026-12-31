@@ -2,12 +2,11 @@
 # The release's package, as .github/workflows/release.yml makes it once the build and the tests passed: the ARM
 # program built here (make, zig), packed and signed with your author key (plugcheck.py pack), checked again
 # (plugcheck.py show).  The workflow then attests it (actions/attest-build-provenance: GitHub's word that this run, of
-# this commit, built it) and publishes it as the release's asset <id>-<version>.hmp, which is what the plugin index
-# lists (README.md "Getting listed").  You can run it yourself, with a key of your own, to see a tag would release:
+# this commit, built it) and publishes the signed package under the dotted tag and the index filename.
 #
 #   tools/release.sh TAG OWNER/REPOSITORY KEY DIST [PROGRAM_SHA256]
 #
-# TAG the tag (v<the manifest's version>), OWNER/REPOSITORY the GitHub repository (the manifest's source has to be
+# TAG the tag (the manifest's version_name, X.Y.Z), OWNER/REPOSITORY the GitHub repository (the manifest's source has to be
 # https://github.com/OWNER/REPOSITORY: the index takes a package from its source's releases only, and the attestation
 # names that repository), KEY your author key (its public half has to be keys/author.pub: an Echo takes updates only
 # from the key it pinned), DIST a folder for the package and its description.  PROGRAM_SHA256 (64 hex digits; required
@@ -29,25 +28,28 @@ fi
 field() { python3 -c 'import json, sys; print(json.load(open("manifest.json"))[sys.argv[1]])' "$1"; }
 id=$(field id)
 version=$(field version)
+name=$(python3 tools/release_version.py)
 # the template's placeholders are no plugin to release (README.md "Use this template")
 [ -f keys/author.pub ] || fail "no keys/author.pub: run make key and commit keys/author.pub (never secrets/)"
 [ "$(field source)" = "https://github.com/$repo" ] ||
     fail "manifest.json's source is $(field source), not this repository (https://github.com/$repo): the plugin index takes the package from its source's releases only"
-[ "$tag" = "v$version" ] || fail "tag $tag, but manifest.json says version $version"
+[ "$tag" = "$name" ] || fail "tag $tag, but manifest.json says version_name $name"
 # the key that signs is the one Echos pinned: another would make this release a new install everywhere
 python3 -c 'import sys; k = open(sys.argv[1], "rb").read(); sys.exit(len(k) != 64 or k[32:] != open("keys/author.pub", "rb").read())' "$key" ||
     fail "the signing key is not the key of keys/author.pub"
 # built here, in the job that attests it; the same bytes as the build job's (a reproducible build), where given
-rm -f "build/$id" "build/$id-$version.hmp"
+rm -f "build/$id" "build/$id-$name.hmp"
 make "build/$id" >&2
 if [ $# -ge 5 ]; then
     [ "$(sha256sum "build/$id" | cut -d' ' -f1)" = "$want" ] ||
         fail "the program built here is not the build job's (the one the tests ran): the build is not reproducible"
 fi
-make "build/$id-$version.hmp" KEY="$key" >&2
+make "build/$id-$name.hmp" KEY="$key" >&2
 mkdir -p "$dist"
-cp "build/$id-$version.hmp" "$dist/"
+cp "build/$id-$name.hmp" "$dist/"
 # no pipe: a package whose signature does not hold ends the release here
-python3 sdk/plugcheck.py show "$dist/$id-$version.hmp" > "$dist/$id-$version.txt"
-cat "$dist/$id-$version.txt" >&2
-echo "$dist/$id-$version.hmp"
+python3 sdk/plugcheck.py show "$dist/$id-$name.hmp" > "$dist/$id-$name.txt"
+cat "$dist/$id-$name.txt" >&2
+# The community index requires <id>-<integer>.hmp. Both assets share the attested digest.
+cp "$dist/$id-$name.hmp" "$dist/$id-$version.hmp"
+echo "$dist/$id-$name.hmp"
