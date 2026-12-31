@@ -125,6 +125,9 @@ cannot identify arbitrary names or private recordings.
 Every Monday at 05:17 UTC or by manual dispatch, CI resolves `refs/heads/release` with `git ls-remote`
 and checks out that exact commit. [Upstream's build workflow](https://github.com/Gamer92000/echo-dot-assist/blob/809e4fed14749e7e0694a8ebf2aa0961cb0afa60/.github/workflows/build.yml#L1-L4)
 identifies this branch as Release and main as beta. The job reports any SDK file differences, copies
-the Release SDK into the disposable checkout and runs `make test`. Drift alone fails the run even when
-both suites pass. A newer commit with identical SDK files passes. Updating the repository pin is a
-separate reviewed change.
+the Release SDK into the disposable checkout and runs `make test`. Because the job runs upstream code,
+[`cache-mode: none`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#cache-mode)
+disables both reads and writes to the GitHub Actions cache.
+
+Drift alone fails the run even when both suites pass. A newer commit with identical SDK files passes.
+Updating the repository pin is a separate reviewed change.

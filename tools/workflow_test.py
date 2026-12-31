@@ -626,6 +626,7 @@ tools/sync.sh ../echo-dot-assist
 make test PY=/usr/bin/python3
 exit "$drift"'''
 COMPAT = {"name": "hassmic Release compatibility", "permissions": {"contents": "read"}, "env": HASSMIC,
+          "cache-mode": "none",
           "on": {"schedule": [{"cron": "17 5 * * 1"}], "workflow_dispatch": None},
           "jobs": {"compatibility": {"runs-on": "ubuntu-24.04", "timeout-minutes": "60", "steps": [
               {**CO, "with": {"path": "plugin", "persist-credentials": "false"}},

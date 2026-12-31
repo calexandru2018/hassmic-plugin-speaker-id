@@ -115,6 +115,11 @@ breaks = {
     "compat: no broker tests": ("weekly and manual Release compatibility", F(COMPAT, "make test", "make host")),
     "compat: drift ignored": ("weekly and manual Release compatibility", F(COMPAT, 'exit "$drift"', "exit 0")),
     "compat: write permissions": ("weekly and manual Release compatibility", F(COMPAT, "contents: read", "contents: write")),
+    "compat: implicit cache permissions": ("weekly and manual Release compatibility", F(COMPAT, "cache-mode: none\n", "")),
+    "compat: cache reads": ("weekly and manual Release compatibility", F(COMPAT, "cache-mode: none", "cache-mode: read")),
+    "compat: cache writes": ("weekly and manual Release compatibility", F(COMPAT, "cache-mode: none", "cache-mode: write")),
+    "compat: job overrides cache ban": ("weekly and manual Release compatibility",
+                                       F(COMPAT, "  compatibility:\n", "  compatibility:\n    cache-mode: write-only\n")),
     "compat: floating checkout": ("every action by the one commit ACTIONS names", F(COMPAT, CHECKOUT, "actions/checkout@v7")),
     # release.yml as a whole
     "release: env for all jobs": ("nothing for all jobs", R("permissions:\n  contents: read\n\njobs:", "permissions:\n  contents: read\n\nenv:\n  X: y\n\njobs:")),

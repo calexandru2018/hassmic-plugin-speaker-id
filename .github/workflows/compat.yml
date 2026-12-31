@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+# This workflow executes the moving upstream SDK. Keep it out of the shared Actions cache.
+cache-mode: none
+
 env:
   HASSMIC_REPO: Gamer92000/echo-dot-assist
 
