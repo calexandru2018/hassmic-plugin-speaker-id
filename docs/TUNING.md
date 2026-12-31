@@ -1,99 +1,96 @@
-# Tuning & recipes
+# Tuning and recipes
 
-How to tune Speaker ID for your household, and the fuller Home Assistant automations. New here? Start with the
-[README](../README.md).
+Start with [installation and enrollment](../README.md#install). Change one setting at a time,
+then test with several different requests from each speaker at their usual speaking distance.
 
 ## Recognition modes
 
-The **Recognition mode** setting decides how voices get into the three slots.
+Use **automatic** if you want the Echo to discover up to three voices. Use **enrolled** if
+you want to choose which voices can match. A guest or TV can take a free slot in automatic
+mode. In enrolled mode neither can create a profile, though similar speech or a replay can
+still match an existing one.
 
-| Mode | Learns by itself | Recognizes | Pick it when |
-|---|---|---|---|
-| **Automatic** (default) | yes — from ordinary requests | whoever it has learned | you want zero setup and don't mind the TV or a frequent guest eventually taking a slot |
-| **Enrolled** | no | only voices you register | you want just the people of the house recognized — the TV, a baby and guests must stay `unknown` |
+Each Echo has its own profiles. Switching modes discards unfinished enrollment and clears the
+pool of unknown prints. Automatic profiles stay on disk and start matching again when you
+return to automatic. Manually enrolled prints stay frozen in either mode.
 
-Switching mode **clears the auto-learn pool** (the unknown requests waiting to form a new voice). Enrolled voices
-survive the switch; automatically-learned voices stay on disk but are ignored while in enrolled mode. Profiles are
-per Echo, and **all** voices are forgotten if the voice model changes.
+**Upgrading an existing profile store.** V4 reads V1, V2 and V3 profiles as automatic.
+Giving a slot a name does not enroll it. If you switch to enrolled mode after upgrading,
+expect `unknown` until you register a voice. A model with a different CRC invalidates all
+stored profiles. Enroll again after changing models.
 
 ### Enrolling voices
 
-Enrolment works in either mode, and an **enrolled voice is frozen** — ordinary requests never change it. Press
-**Enroll voice N** (`enroll_N`), then speak **three** ordinary complete requests within **2 minutes**, watching the
-statistics row count `1/3 → 2/3 → 3/3`. Press **Enroll voice N** again to cancel; it also cancels on expiry, a
-restart, or a model change. Nothing is saved until the third request succeeds, so a cancel or a failure leaves any
-previous voice in that slot untouched. No audio is kept.
+Press **Enroll voice N** once, then make three different requests within two minutes.
+The timer starts when you arm the slot. Only requests begun after arming qualify.
+Wait for the card to show `1/3`, then `2/3`, then `Voice N enrolled (3/3)`.
+The speaker stays `unknown` during training. Test with a fourth request.
 
-A capture is **rejected** — the reason shows on the card, then you retry — when it is:
+A rejected sample leaves earlier accepted samples in place. If someone else spoke first,
+press the same button to cancel, then press it once more to start over. Arming a different
+slot discards the previous attempt. On timeout, restart or a failed write, the prior saved
+voice stays in place. The normal model-change rule above still applies.
 
-| Reason | Meaning |
+| Message on the card | What to try |
 |---|---|
-| `too short` / `speech exceeds length limit` | under 1 s of speech, or longer than **Longest speech used** |
-| `muted` / `incomplete request` / `missing audio` / `clipped audio` | the Echo didn't hand over clean, complete audio |
-| `inconsistent voice` | doesn't sound like the captures already taken for this slot |
-| `duplicate request` | the same request counted twice, or two captures almost identical |
-| `matches another enrolled voice` / `ambiguous voice` | too close to a voice already enrolled in another slot |
-| `below enrollment threshold` | the three captures together aren't strong enough to pass **Threshold** and **Learns above** |
+| `too short` / `speech exceeds length limit` | Speak for at least one second and stay under **Longest speech used**. Try a two- or three-second request. |
+| `muted` / `incomplete request` / `missing audio` | Unmute if needed and let the next request finish without cancelling or interrupting. |
+| `clipped audio` | Move a little farther away, speak at a normal level and keep the request brief. |
+| `inconsistent voice` | Check that the same person is speaking and reduce background speech. |
+| `duplicate request` | Use a different utterance. Repeated request IDs and nearly identical prints are rejected. |
+| `matches another enrolled voice` / `ambiguous voice` | Check which slot already holds this voice. Re-enroll that slot to replace its samples. |
+| `below enrollment threshold` | Try clearer speech. If you raised either threshold, try the defaults. |
+| `enrollment not saved` | Check the plugin log for storage errors, wait for the Echo to accept writes and start a fresh enrollment. |
 
-The checks use the same **Threshold** and **Learns above** from the table below (plus a fixed 0.10 separation
-margin), so raising those makes enrolment stricter too.
+Each pair of samples must reach a cosine similarity of 0.45. A pair at or above 0.9999
+counts as a duplicate. At the final check, each sample's mean similarity to the other two
+must reach **both** configured thresholds after rounding. It must also lead the closest other
+enrolled voice by at least 0.10 before rounding. A sample matching another enrolled slot at
+**Threshold** is rejected even if the captures agree with each other.
 
 ## Thresholds
 
-The **likeness** is the number the plugin works with: 0 to 100, how close a request's voice print is to a voice's
-samples. The two numbers you can set decide what it does with it.
+| Setting | Default | Effect |
+|---|---|---|
+| **Threshold** | 50 | Minimum rounded likeness to name a voice. Raising it usually trades fewer wrong names for more unknowns. |
+| **Learns above** | 60 | Minimum rounded likeness to update an automatic profile after a clear match. Also applies to final enrollment validation. |
+| **Longest speech used** | 4 s | Ordinary recognition uses up to this much trimmed speech. Enrollment rejects longer speech. Adjustable from 2 to 10 seconds. |
+| Minimum lead | 0.10, fixed | Raw cosine gap between the best and second-best voices. A smaller gap makes an otherwise qualifying request ambiguous. |
 
-| Setting | Default | What it decides | Higher | Lower |
-|---|---|---|---|---|
-| **Threshold** | 50 | The least likeness for a request to be given a voice. Below it the request is unknown. It is also the line for new voices: three alike unknown requests become a new voice only if none of them reaches it with a known voice | fewer wrong names, more unknown; a guest more easily gets a voice of their own | fewer unknown; a guest is more easily taken for someone you know |
-| **Learns above** | 60 | The least likeness for a named request to become one of its voice's samples | learns more slowly, only from clear requests | learns faster, and a doubtful request may slip in |
-| **Longest speech used** | 4 s | Speech beyond it is not used | a little surer, slower (about 0.7 s per s on an Echo Dot 5) | faster, a little less sure |
-| Lead | 10, fixed | The best voice must be at least this far ahead of the next, or the request is unknown | | |
+Keep **Learns above** at or above **Threshold**. If people are confused with one another,
+try raising **Threshold** by five points and test again. If clear speech frequently gives
+`unknown`, compare the reported likeness with **Threshold** before lowering it. A small
+lead over a second voice can still prevent a match.
 
-Keep **Learns above** at or over **Threshold**: a voice should learn only from requests it is sure of.
-
-```
-likeness  0 ─────────────── 30 ──────────── 50 ───────── 60 ─────────────── 100
-          different people       unsure        named      named and learned
-                                  │             │          │
-                                  │         Threshold   Learns above
-                                  └─ small households may move Threshold down here
-```
-
-Which values suit your home:
-
-| Household | Threshold | Learns above | Why |
-|---|---|---|---|
-| Two or more adults, guests now and then | **50** (default) | **60** (default) | a balance between wrong names and unknown |
-| An adult and a child, nobody else | 30–40 | 55–60 | their voices are far apart, while a child's short commands score low (35–55): a lower Threshold names nearly all of them and still keeps the two apart |
-| Two alike voices (siblings, a parent and a grown-up child) | 55–60 | 65–70 | the voices are close: ask for more likeness; expect more unknown |
-
-Change one number at a time and watch **last: …, likeness** on the card for a day before the next.
-If a voice keeps getting wrong names, **Forget voice N** and let it learn again with a higher Threshold.
+In automatic mode a below-threshold print can enter the pool. When three prints cluster,
+the plugin compares their normalized center against known voices. A cluster that already
+matches one is dropped. A free slot is required for a new voice.
 
 ## Automations
 
-Beyond the [greet recipe in the README](../README.md#greet-a-person-when-it-is-their-turn), two more. Written for an
-Echo called `my_echo` with the plugin as number `1`: put in your own ids from the
-[entities table](../README.md#in-home-assistant).
+Replace the example IDs with your [actual entities](../README.md#in-home-assistant).
+The prefix `plugin_10` comes from the ten characters in `speaker-id`. All actions
+run after recognition, which can finish while Assist is already replying.
 
-> [!NOTE]
-> The answer comes 1–3 s after the request ends, often while the reply already plays. Use it for what comes next,
-> not to change the reply to that very request.
+### Greet by name with the speaker sensor
 
-### Greet by name with the `speaker` sensor
-
-The `speaker` sensor holds the **name** of the last person (or `unknown`), so one automation covers everyone
-instead of one per voice sensor.
+This uses a [state trigger](https://www.home-assistant.io/triggers/state/) and
+[Assist satellite announcements](https://www.home-assistant.io/integrations/assist_satellite/).
+The greeting fires when the label changes to a known name. Two consecutive requests
+with the same label leave the state unchanged. Renaming a slot can also change the label.
 
 ```yaml
 alias: "Speaker ID: greet by name"
 triggers:
   - trigger: state
-    entity_id: sensor.my_echo_plugin_1_speaker_id_speaker
+    entity_id: sensor.my_echo_plugin_10_speaker_id_speaker
+    to: null
 conditions:
   - condition: template
-    value_template: "{{ trigger.to_state.state not in ['unknown', 'unavailable', ''] }}"
+    value_template: >-
+      {{ trigger.from_state is not none and trigger.to_state is not none
+         and trigger.from_state.state != 'unavailable'
+         and trigger.to_state.state not in ['unknown', 'unavailable', ''] }}
 actions:
   - action: assist_satellite.announce
     target:
@@ -103,51 +100,58 @@ actions:
 mode: single
 ```
 
-> [!NOTE]
-> `speaker` changes only when the **person** changes, so this fires once per new speaker, not on every request.
-> To act on **every** request (even the same person twice in a row), trigger on the `statistics` sensor instead
-> and read `sensor.my_echo_plugin_1_speaker_id_speaker` inside the automation.
+### Count repeated requests from the same speaker
 
-### Count every request of each person
+Create a [counter helper](https://www.home-assistant.io/integrations/counter/) named
+`counter.requests_voice_1`. The plugin publishes **Statistics** before the separate voice
+sensors. Use the same statistics update for the count and the label to avoid reading the
+previous speaker. The example uses the default label `Voice 1`. Change it if you renamed
+that slot. Duplicate this automation for other labels and counters.
 
-The statistics row changes after **every** judged request, so it fires each time, even when the same person speaks
-twice. One `counter` helper per voice.
+The check requires both the total and known counts to increase by one. It ignores button
+prompts, enrollment, unknowns, short requests and resets. It skips updates if Home Assistant
+missed an intermediate state or the 255-byte text limit cut off the last speaker. Treat
+this as a convenience counter.
 
 ```yaml
-alias: "Speaker ID: count requests"
+alias: "Speaker ID: count Voice 1 requests"
 triggers:
   - trigger: state
-    entity_id: sensor.my_echo_plugin_1_speaker_id_statistics
+    entity_id: sensor.my_echo_plugin_10_speaker_id_statistics
+    to: null
+conditions:
+  - condition: template
+    value_template: >-
+      {% set old = trigger.from_state.state if trigger.from_state is not none else '' %}
+      {% set new = trigger.to_state.state if trigger.to_state is not none else '' %}
+      {% set before = old.split() %}
+      {% set after = new.split() %}
+      {{ before | length >= 5 and after | length >= 5
+         and before[1:3] == ['requests', '·'] and after[1:3] == ['requests', '·']
+         and before[4] == 'known' and after[4] == 'known'
+         and (after[0] | int) == (before[0] | int) + 1
+         and (after[3] | int) == (before[3] | int) + 1
+         and ' | last: Voice 1, likeness ' in new }}
 actions:
-  - choose:
-      - conditions:
-          - condition: state
-            entity_id: binary_sensor.my_echo_plugin_1_speaker_id_voice_1
-            state: "on"
-        sequence:
-          - action: counter.increment
-            target:
-              entity_id: counter.requests_voice_1
-      - conditions:
-          - condition: state
-            entity_id: binary_sensor.my_echo_plugin_1_speaker_id_voice_2
-            state: "on"
-        sequence:
-          - action: counter.increment
-            target:
-              entity_id: counter.requests_voice_2
+  - action: counter.increment
+    target:
+      entity_id: counter.requests_voice_1
 mode: queued
 ```
 
-### Quieter for the child
+### Use a quieter volume for Voice 2
 
-Voice 2 is the child: the Echo turns down when they speak, and back up when anyone else does.
+This example uses 40% while Voice 2 is on and 70% when it turns off, including after an
+unknown or too-short result. It sets fixed levels, so choose values appropriate for the device.
 
 ```yaml
-alias: "Speaker ID: child's volume"
+alias: "Speaker ID: quieter for Voice 2"
 triggers:
   - trigger: state
-    entity_id: binary_sensor.my_echo_plugin_1_speaker_id_voice_2
+    entity_id: binary_sensor.my_echo_plugin_10_speaker_id_voice_2
+    from:
+      - "on"
+      - "off"
     to:
       - "on"
       - "off"
