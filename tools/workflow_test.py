@@ -202,7 +202,9 @@ check(set(rel) == {"name", "on", "permissions", "jobs"},
 # them passed every break when made always true one at a time: a review of the template's 1beecab, microWakeWord's
 # 3a835c0)
 check(list(on) == ["push"], f"release.yml has one trigger, a push (no schedule, no other event): {list(on)}")
-check(on.get("push") == {"tags": ["v*"]}, f"release.yml runs for a tag v* and nothing else: {on.get('push')}")
+core_tag = "[0-9]+.[0-9]+.[0-9]+"
+tags = [core_tag] + [f"{core_tag}-{stage}.[0-9]+" for stage in ("alpha", "beta", "rc")]
+check(on.get("push") == {"tags": tags}, f"release.yml runs only for final and numbered preview tags: {on.get('push')}")
 jobs = rel.get("jobs") or {}
 check(set(jobs) == {"checks", "release"}, f"release.yml's jobs are the checks and the release job, no other: {sorted(jobs)}")
 check(jobs.get("checks") == {"uses": "./.github/workflows/build.yml"},
@@ -271,7 +273,11 @@ pkg=$(tools/release.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" secrets/author.ke
 echo "path=$pkg" >> "$GITHUB_OUTPUT\""""
 PUBLISH = """name=$(python3 -c 'import json; print(json.load(open("manifest.json"))["name"])')
 cp "$BUNDLE" "$PACKAGE.sigstore.json"
-gh release create "$GITHUB_REF_NAME" dist/* --title "$name $GITHUB_REF_NAME" --generate-notes"""
+flags=()
+if [[ $GITHUB_REF_NAME == *-* ]]; then
+  flags=(--prerelease --latest=false)
+fi
+gh release create "$GITHUB_REF_NAME" dist/* --title "$name $GITHUB_REF_NAME" "${flags[@]}" --generate-notes"""
 RELEASE_JOB = {
     "needs": "checks", "runs-on": "ubuntu-24.04", "timeout-minutes": "15", "environment": "release",
     "permissions": {"contents": "write", "id-token": "write", "attestations": "write"},
@@ -340,6 +346,26 @@ def bash(script, cwd, env):
 
 pkg = next((x for x in r.get("steps") or [] if isinstance(x, dict) and x.get("id") == "package"), {})
 man = json.load(open(os.path.join(ROOT, "manifest.json")))
+# Run the Publish step with a stand-in gh and no credentials.
+publish = next((x for x in r.get("steps") or [] if isinstance(x, dict) and x.get("name") == "Publish"), {})
+for tag in ("1.2.3", "1.2.3-alpha.1", "1.2.3-beta.2", "1.2.3-rc.10"):
+    with tempfile.TemporaryDirectory(prefix="publish-step-") as t:
+        os.mkdir(os.path.join(t, "dist"))
+        json.dump(man, open(os.path.join(t, "manifest.json"), "w"))
+        package = f"dist/{man['id']}-{tag}.hmp"
+        open(os.path.join(t, package), "w").close()
+        open(os.path.join(t, "bundle"), "w").close()
+        stub = 'gh() { printf "%s\\n" "$@"; }\n'
+        run = bash(stub + publish.get("run", ""), t,
+                   {"GITHUB_REF_NAME": tag, "PACKAGE": package, "BUNDLE": "bundle"})
+        expected = ["release", "create", tag, package, package + ".sigstore.json",
+                    "--title", f"{man['name']} {tag}"]
+        if tag != "1.2.3":
+            expected.extend(["--prerelease", "--latest=false"])
+        expected.append("--generate-notes")
+        check((run.returncode, run.stdout.splitlines()) == (0, expected),
+              f"Publish marks only previews as prereleases and excludes them from Latest ({tag})")
+
 SHA = hashlib.sha256(b"the build job's program").hexdigest()
 for what, content, ok in (("its SHA-256", SHA + "\n", True), ("no file", None, False), ("an empty file", "", False),
                           ("63 hex digits", SHA[:63] + "\n", False), ("65 hex digits", SHA + "0\n", False),
@@ -357,13 +383,13 @@ for what, content, ok in (("its SHA-256", SHA + "\n", True), ("no file", None, F
         os.chmod(os.path.join(t, "tools", "release.sh"), 0o755)
         out = os.path.join(t, "output")
         run = bash(str(pkg.get("run", "")), t,
-                   {"PLUGIN_SIGNING_KEY": base64.b64encode(bytes(64)).decode(), "GITHUB_REF_NAME": "v1",
+                   {"PLUGIN_SIGNING_KEY": base64.b64encode(bytes(64)).decode(), "GITHUB_REF_NAME": "1.2.3",
                     "GITHUB_REPOSITORY": "someone/plugin", "GITHUB_OUTPUT": out})
         args = open(os.path.join(t, "args")).read().splitlines() if os.path.exists(os.path.join(t, "args")) else None
         said = open(out).read() if os.path.exists(out) else ""
         if ok:
             check(run.returncode == 0, f"the Package step, {what} in checked/: ends well, status 0 ({run.returncode} {run.stderr.strip()[-160:]})")
-            check(args == ["v1", "someone/plugin", "secrets/author.key", "dist", SHA],
+            check(args == ["1.2.3", "someone/plugin", "secrets/author.key", "dist", SHA],
                   f"the Package step, {what} in checked/: tools/release.sh given it as its fifth argument ({args})")
             check(said == "path=dist/x.hmp\n", f"the Package step, {what} in checked/: the package's path is the step's output ({said!r})")
             check(not os.path.exists(os.path.join(t, "secrets", "author.key")), f"the Package step, {what} in checked/: the key gone after")

@@ -1,4 +1,4 @@
-{ "id": "speaker-id", "name": "Speaker ID", "version": 5, "version_name": "0.4.0",
+{ "id": "speaker-id", "name": "Speaker ID", "version": 6, "version_name": "0.5.0",
   "requires": {"core": 1, "files": 1, "storage": 1, "request.audio": 1, "ha.entities": 1, "ha.actions": 1},
   "author": "calexandru2018", "source": "https://github.com/calexandru2018/hassmic-plugin-speaker-id", "license": "Apache-2.0",
   "description": "Tells which of up to 3 voices spoke to this Echo, learning automatically or using only enrolled voices. Home Assistant gets the speaker name and three voice sensors. The audio is not kept and never leaves the Echo.",

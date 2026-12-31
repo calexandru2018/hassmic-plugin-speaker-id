@@ -81,6 +81,12 @@ def F(path, old, new):
     return {path: (old, new)}
 
 
+RELEASE_TAGS = """    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
+"""
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 IMPOSTOR = "c7d749a2d57b4b375d1ebcd17cfbfb60c676f18e"      # served by GitHub as an actions/checkout commit, on none of its refs
 PKG_SHA = '          [[ $sha =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the build job\'s artifact holds no SHA-256 of its program ($id.sha256)"; exit 1; }\n'
@@ -112,11 +118,18 @@ breaks = {
     "compat: floating checkout": ("every action by the one commit ACTIONS names", F(COMPAT, CHECKOUT, "actions/checkout@v7")),
     # release.yml as a whole
     "release: env for all jobs": ("nothing for all jobs", R("permissions:\n  contents: read\n\njobs:", "permissions:\n  contents: read\n\nenv:\n  X: y\n\njobs:")),
-    "release: a second tag pattern": ("release.yml runs for a tag v* and nothing else", R("    tags: ['v*']\n", "    tags: ['v*', 'x*']\n")),
+    "release: a second tag pattern": ("release.yml runs only for final and numbered preview tags", R(RELEASE_TAGS, RELEASE_TAGS + "      - 'x*'\n")),
+    "release: missing alpha trigger": ("release.yml runs only for final and numbered preview tags",
+                                       R("-alpha.[0-9]+", "-preview.[0-9]+")),
+    "release: preview published as final": ("Publish marks only previews as prereleases",
+                                            R("flags=(--prerelease --latest=false)", "flags=()")),
+    "release: final published as preview": ("Publish marks only previews as prereleases",
+                                            R("flags=()", "flags=(--prerelease --latest=false)")),
+    "release: legacy tag": ("release.yml runs only for final and numbered preview tags", R(RELEASE_TAGS, "    tags: ['v*']\n")),
     "release: the checks called with an input": ("the checks are build.yml, called",
                                                  R("    uses: ./.github/workflows/build.yml\n", "    uses: ./.github/workflows/build.yml\n    with:\n      x: y\n")),
     "release: the workflow's permissions write": ("the workflow's permissions: read", R("permissions:\n  contents: read\n\njobs:", "permissions:\n  contents: write\n\njobs:")),
-    "release: run by hand too": ("release.yml is never run by hand", R("    tags: ['v*']\n", "    tags: ['v*']\n  workflow_dispatch:\n")),
+    "release: run by hand too": ("release.yml is never run by hand", R(RELEASE_TAGS, RELEASE_TAGS + "  workflow_dispatch:\n")),
     # what the release job may be (reviews of 6bca341, 032e15c)
     "release: the job if: always()": ("the release job is the one this test allows", R("    needs: checks\n", "    needs: checks\n    if: always()\n")),
     "release: a step between Package and Attest": ("the release job is the one this test allows",
@@ -191,9 +204,9 @@ breaks = {
     "rustpin.sh: the download not checked": ("unpacks and installs nothing", F(os.path.join("tools", "rustpin.sh"), "sha256sum -c --quiet - >&2 ||", "true ||")),
     # one rule a check (a review of the template's 1beecab and microWakeWord's 3a835c0: a rule that was one operand of
     # another check's `and` passed every break when made always true): a break for each of those rules
-    "release: a schedule too": ("release.yml has one trigger, a push", R("    tags: ['v*']\n", "    tags: ['v*']\n  schedule:\n    - cron: '0 3 * * *'\n")),
-    "release: called by another workflow": ("release.yml is never called by another workflow", R("    tags: ['v*']\n", "    tags: ['v*']\n  workflow_call:\n")),
-    "release: run for pull requests": ("release.yml never runs for a pull request", R("    tags: ['v*']\n", "    tags: ['v*']\n  pull_request:\n")),
+    "release: a schedule too": ("release.yml has one trigger, a push", R(RELEASE_TAGS, RELEASE_TAGS + "  schedule:\n    - cron: '0 3 * * *'\n")),
+    "release: called by another workflow": ("release.yml is never called by another workflow", R(RELEASE_TAGS, RELEASE_TAGS + "  workflow_call:\n")),
+    "release: run for pull requests": ("release.yml never runs for a pull request", R(RELEASE_TAGS, RELEASE_TAGS + "  pull_request:\n")),
     "release: a third job": ("release.yml's jobs are the checks and the release job",
                              R("  release:\n    needs: checks\n", "  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n\n  release:\n    needs: checks\n")),
     "release: a second secret": ("release.yml names one secret, once", R("          GH_TOKEN: ${{ github.token }}\n", "          GH_TOKEN: ${{ github.token }}\n          X: ${{ secrets.X }}\n")),

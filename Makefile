@@ -1,6 +1,6 @@
 # hassmic plugin speaker-id: one static ARMv7 musl program in a package (.hmp).
 #
-#   make                 build/speaker-id-<version>.hmp, signed with KEY (default secrets/author.key)
+#   make                 build/speaker-id-<X.Y.Z>.hmp, signed with KEY (default secrets/author.key)
 #   make key             your author key: secrets/author.key (never in git, back it up) and keys/author.pub
 #   make host            build/speaker-id-host: the same plugin for the PC (tests)
 #   make test            the plugin against a stand-in hassmic (tools/broker_test.py, tests/data/), on the PC and as
@@ -22,7 +22,10 @@ HASSMIC ?= ../echo-dot-assist
 INDEX ?= ../hassmic-plugins
 manifest = $(shell python3 -c 'import json; print(json.load(open("manifest.json"))["$(1)"])')
 ID := $(call manifest,id)
-VERSION := $(call manifest,version)
+VERSION_NAME := $(shell python3 tools/release_version.py)
+ifeq ($(VERSION_NAME),)
+$(error Invalid release version in manifest.json)
+endif
 ZIG := $(shell command -v zig 2>/dev/null)
 PLUGIN_CC ?= $(if $(ZIG),$(ZIG) cc -target arm-linux-musleabihf -mcpu=cortex_a7,)
 HOST_CC ?= gcc
@@ -36,7 +39,7 @@ SRC := $(wildcard src/*.c)
 HDR := $(wildcard src/*.h) sdk/hassmic_plugin.h sdk/plugmsg.h
 # -ffast-math: NEON for the float loops on ARMv7 (3.5x on an Echo Dot 5, the same voice prints)
 CFLAGS := -O3 -ffast-math -Wall -Wextra -static -Wl,-z,noexecstack -Isdk -Isrc
-PKG := build/$(ID)-$(VERSION).hmp
+PKG := build/$(ID)-$(VERSION_NAME).hmp
 
 all: $(PKG)
 
@@ -128,8 +131,9 @@ release-test:
 	python3 tools/workflow_test.py
 	python3 tools/workflow_breaks.py
 	python3 tools/release_test.py
+	python3 tools/indexcheck_test.py
 
-# RELEASED: the release's own asset, downloaded (gh release download v<version> -p '<id>-<version>.hmp'): the entry
+# RELEASED: the release's own asset, downloaded (gh release download <X.Y.Z> -p '<id>-<X.Y.Z>.hmp'): the entry
 # names its bytes, and its attestation is checked where gh is there.  Without it: this tree's build, a preview
 index-check: $(if $(RELEASED),,$(PKG))
 	python3 tools/indexcheck.py $(INDEX) $(or $(RELEASED),$(PKG)) $(if $(RELEASED),--released)

@@ -5,7 +5,7 @@ asset it fetches (the package's form, the manifest as an Echo reads it, its sign
 rules a file shows, the capabilities, signature and LICENSE the entry names, no listing in it), and, given the
 release's own asset (--released) and gh, its attestation as the index verifies it (tools/attest.py: this repository's
 GitHub Actions built it at the tag's commit, on a runner GitHub hosts, in .github/workflows/release.yml's own run for
-the push of the tag v<version>), and every action that workflow and those it calls use there by a commit of the
+the push of the tag X.Y.Z), and every action that workflow and those it calls use there by a commit of the
 action's own repository, all the way down (tools/workflow.py: each action's own metadata at its commit too).  Then
 the entry plugins/<id>.json your pull request would add, as the index's own `index.py entry` makes it, with the
 commit, the workflow and the release asset's address filled in.
@@ -15,12 +15,13 @@ commit, the workflow and the release asset's address filled in.
 
 The tier is community: what a plugin by anyone is listed as (the whole log is for official plugins only).  The
 index builds nothing: it lists the asset your release workflow (.github/workflows/release.yml) built from the tag
-v<version>, attested and published, and only where the entry names its bytes (the manifest's digest, your signature,
+X.Y.Z, attested and published, and only where the entry names its bytes (the manifest's digest, your signature,
 the LICENSE's SHA-256, the capabilities).  So the entry is to be taken from that asset (RELEASED): the package `make`
 built here is a preview, and its digests are the release's only where this build is that one byte for byte (the
 same commit, zig 0.13.0); said.  The commit is the tag's where the tag is here, else HEAD, said; outside a git
 checkout a stand-in, said."""
 import hashlib, json, os, subprocess, sys
+from release_version import release_version
 
 # the workflow that builds, attests and publishes the release (the entry's "workflow": the attestation has to be its
 # own run for the tag's push, and the index's maintainer reads it and everything it calls and runs)
@@ -48,7 +49,7 @@ try:
 except index.Bad as e:
     sys.exit(f"index-check: the index would refuse it: {e}")
 src = m.get("source", "https://github.com/<you>/<repository>")
-tag = f"v{m.get('version')}"
+tag = release_version(m)
 
 
 def git(*args):
@@ -58,7 +59,7 @@ def git(*args):
 
 head = git("rev-parse", "HEAD")
 in_git = head is not None and len(head) in (40, 64)
-tagged = git("rev-parse", "--verify", "-q", f"{tag}^{{commit}}") if in_git else None
+tagged = git("rev-parse", "--verify", "-q", f"refs/tags/{tag}^{{commit}}") if in_git else None
 # (outside a git checkout: the index's rules held to a stand-in commit, and the entry printed with a word in its place)
 v["commit"] = tagged or (head if in_git else "0" * 40)
 v["workflow"] = WORKFLOW
