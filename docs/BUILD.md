@@ -3,7 +3,49 @@
 Build, test, and the checks that run on every change. For installing and using the plugin, see the
 [README](../README.md).
 
-## Building
+## Build a private test package
+
+On Linux, install GNU Make, Python 3 and Zig 0.13.0. The CI compiler is pinned in
+[zig.txt](../.github/zig.txt). Run these commands from a clean checkout. Use a fresh
+key directory the first time and keep it outside the repository. **Skip the keygen
+command on subsequent builds.** An Echo pins the signing key at first installation.
+
+```sh
+keydir="$HOME/.config/speaker-id-test"
+mkdir -p -m 700 "$keydir"
+python3 sdk/plugcheck.py keygen "$keydir/author.key" "$keydir/author.pub"
+make -B KEY="$keydir/author.key"
+python3 sdk/plugcheck.py show build/speaker-id-5.hmp
+```
+
+Compare the fingerprint printed by `show` with the one displayed on the Echo before
+confirming installation. Keep your private key safe and back it up. Your private build
+uses a different signing identity from the published fork. Switching identities requires
+a fresh install and may lose stored voices. The repository's `make key` target writes
+`keys/author.pub`, which is already tracked here. The commands above leave it intact.
+
+The package filename uses the integer `version` in [manifest.json](../manifest.json).
+For version 5 it is `speaker-id-5.hmp`. Upload the [model](../models/ecapa512_fp16.spk)
+separately on the plugin card.
+
+## Publishing a release
+
+A branch push runs CI. Only a tag matching `v<version>` starts a release, for example
+`v5` for integer version 5. The displayed `version_name` is separate. Increment the
+integer before distributing an update to an already installed version.
+
+Before tagging, configure the GitHub **release** environment with the
+`PLUGIN_SIGNING_KEY` environment secret. Its value is the base64 encoding of the
+64-byte author signing key corresponding to [keys/author.pub](../keys/author.pub).
+Keep this value out of Git, logs and chat. A personal access token authenticates Git
+operations and cannot sign a plugin.
+
+[release.yml](../.github/workflows/release.yml) runs the full checks, rebuilds the ARM
+program and compares its digest with CI. It verifies the tag, repository and public
+key before publishing a signed package and its provenance bundle. Confirm that the
+`.hmp` appeared under Releases before directing users to download it.
+
+## Development commands
 
 ```sh
 make            # build/speaker-id-<version>.hmp, signed with secrets/author.key
@@ -22,7 +64,8 @@ See [model provenance and parity checks](../models/SOURCE.md) for the pinned dow
 | `src/ecapa.c` | ECAPA-TDNN 512 in plain C (cosine ≥ 0.999999 against onnxruntime) |
 | `src/spkmodel.c` | the `.spk` format: named tensors (f32, f16, int8) with a CRC-32 |
 | `src/main.c` | the plugin: the request's audio, the voices, the card, storage |
-| `sdk/` | hassmic's plugin SDK, from [hassmic-plugin-template](https://github.com/Gamer92000/hassmic-plugin-template) |
+| `src/client.c` | Uses the pinned client's synchronous write for enrollment. Recheck its queue handling on SDK updates. |
+| `sdk/` | hassmic plugin SDK from the [pinned commit](../sdk/VERSION) of [echo-dot-assist](https://github.com/Gamer92000/echo-dot-assist) |
 
 ## CI and local checks
 

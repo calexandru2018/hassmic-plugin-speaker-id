@@ -1,7 +1,18 @@
 # Changelog
 
 Versions as the Echo shows them (the manifest's `version_name`); the number in brackets is the manifest's `version`,
-which every update raises. Each version keeps the voices the one before learned.
+which every update raises. The release history below the fork changes comes from upstream.
+
+## Unreleased fork changes
+
+- Added optional enrollment for three voice slots, a speaker name sensor and
+  an enrolled-only recognition mode. Automatic learning remains the default.
+- Added V4 profile flags within the previous 6,460-byte maximum. Older voices
+  migrate as automatic. Loading a different model CRC clears the profiles.
+- Hardened model loading and profile recovery. Added reproducible model checks,
+  native and emulated broker tests, sandbox checks and weekly SDK comparison.
+- This fork has its own signing key. See [installation](README.md#install)
+  before switching from an upstream installation.
 
 ## 0.4.0 (5) — 28 November 2026
 

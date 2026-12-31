@@ -1,160 +1,106 @@
 # Speaker ID
 
-**Tells Home Assistant who just spoke to your Echo, and learns the voices by itself.**
+Speaker ID tells Home Assistant which of three voices most likely spoke the last request to an Echo
+running [echo-dot-assist](https://github.com/Gamer92000/echo-dot-assist) (hassmic).
+It runs on the Echo. The plugin keeps voice prints locally and never saves recordings.
 
-A plugin for [echo-dot-assist](https://github.com/Gamer92000/echo-dot-assist) (hassmic). After every request
-("Alexa, turn on the light") it compares the voice with the voices it has heard before and turns on
-`Voice 1`, `Voice 2` or `Voice 3` in Home Assistant. There is no enrolment and nothing to train: the household
-talks to the Echo as always, and the voices sort themselves out. It runs on the Echo; the audio never leaves it.
+| Recognition mode | Which voices can match? | How to start |
+|---|---|---|
+| **Automatic** (default) | Learned and enrolled voices | Speak normally. Three similar unknown requests can fill a free slot. |
+| **Enrolled** | Only voices you enroll | [Register each speaker](#recognition-mode-and-enrolling-voices) on each Echo. Ordinary requests never train a voice in this mode. |
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/overview-dark.svg">
-  <img alt="A request goes from the Echo to Home Assistant as always. hassmic hands Speaker ID a one-way copy of its audio. On the Echo, Speaker ID cuts the silence, makes a voice print with ECAPA-TDNN and compares it with up to 8 samples of each of three voices. Home Assistant gets Voice 1, 2 or 3 turned on, and the plugin's card shows the statistics." src="docs/img/overview-light.svg">
-</picture>
+> [!CAUTION]
+> A recording, TV dialogue or a similar voice can match an enrolled speaker. Use recognition for
+> preferences such as volume. Never use it to authorize access, purchases or other sensitive actions.
 
-> **More:** [Tuning & recipes](docs/TUNING.md) — thresholds and more automations · [Building & CI](docs/BUILD.md) — build, test and the checks.
-
-## What you get
-
-|                                              |                                                                        |
-|----------------------------------------------|------------------------------------------------------------------------|
-| Who spoke the last request                   | ✅ `Voice 1`, `Voice 2`, `Voice 3` in Home Assistant (on/off)           |
-| Enrolment, training, recordings              | – none: it learns from the requests themselves                         |
-| New person in the house                      | ✅ becomes the next free voice after three requests that sound alike    |
-| A voice that changes (a cold, a child growing up) | ✅ every clear request refreshes that voice's samples             |
-| Names                                        | ✅ "Voice 1 name" … on the plugin's card                               |
-| Statistics                                   | ✅ on the plugin's card: requests, known, unknown, per voice, the last  |
-| Runs on                                      | the Echo itself; no network, no cloud, no Home Assistant add-on        |
-| Time per request (Echo Dot 5)                | about 0.7 s for each second of speech: 1–3 s after the request ends    |
-
-|    | Tried on                          |                                                          |
-|----|-----------------------------------|----------------------------------------------------------|
-| ✅ | Echo Dot 5th gen (`cannoli`)      | since 27 November 2026, an adult and a child             |
-| 🧪 | every other model hassmic runs on | builds for all of them (ARMv7); slower CPUs answer later |
-
-## How it works
-
-1. hassmic gives the plugin a one-way copy of each request's audio (`request.audio`): from the wake word to the end
-   of the request, exactly what Home Assistant gets. The plugin cannot change, delay or answer a request.
-2. The silence before and after the speech is cut off; at most 4 s of speech are used ("Longest speech used").
-   Under 1 s of speech the request is "too short" and not judged. A request whose audio arrived incomplete is not
-   judged either.
-3. [ECAPA-TDNN](https://huggingface.co/Wespeaker/wespeaker-voxceleb-ecapa-tdnn512) (WeSpeaker, trained on VoxCeleb)
-   turns the speech into a voice print: 192 numbers that are close for the same voice and far apart for different
-   ones, whatever the words. The model runs in plain C inside the plugin.
-4. The voice print is compared with up to 8 samples of each voice. The **likeness** with a voice is the mean of its
-   two nearest samples, as a number from 0 to 100. It is not a probability: two takes of the same person usually
-   score 55–85, two different people usually under 30.
-5. The best voice wins if its likeness reaches the **Threshold** and it is at least 10 points ahead of the next
-   voice. If it also reaches **Learns above**, the request becomes one of that voice's samples (in place of the
-   oldest when there are 8; a near copy of a sample only refreshes it).
-6. Anything else is **unknown**. Unknown requests are kept (8 at most). When three of them sound alike, they become a
-   new voice in the next free place, unless they also resemble a voice it knows (then they are the same person,
-   said differently, and are dropped).
-
-**Two modes.** The above is **automatic** mode (the default): it learns voices by itself. In **enrolled** mode it
-recognizes *only* voices you register yourself (see [Recognition mode and enrolling voices](#recognition-mode-and-enrolling-voices))
-and never learns anyone else — so the TV, guests and anyone unenrolled always stay `unknown`.
-
-See [Tuning & recipes](docs/TUNING.md) for the modes, the thresholds and how to set them for your household.
+[Install](#install) · [Home Assistant](#in-home-assistant) · [Tuning and recipes](docs/TUNING.md) · [Building and CI](docs/BUILD.md) · [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. On the Echo's settings page, **Plugins**: switch on **Plugins** and **Community plugins**.
-2. Install **Speaker ID**: from **Browse plugins** once the plugin index lists it, or from a file now: download
-   `speaker-id-<version>.hmp` from [Releases](../../releases) and pick it with **Install from file**. The Echo shows
-   what it may do ("Hears everything said to this Echo after the wake word or the button") and waits for its action
-   button: press it once.
-3. On the plugin's card, **Voice model**: click **ECAPA-TDNN 512 (fp16, 12.5 MB)** to fetch it, or upload
-   [`models/ecapa512_fp16.spk`](models/ecapa512_fp16.spk). The card's row turns to "0 requests · …".
-4. Talk to the Echo as always. The first person becomes `Voice 1` after three requests; the next one `Voice 2`.
-   See which one lights up and write the names on the card.
+The plugin targets hassmic's 32-bit ARM environment. Upstream reported about 0.7 seconds
+of processing per second of speech on an Echo Dot 5. Treat that as a rough estimate for
+this fork. Other models may take longer.
 
-The author's key, as the Echo shows it for this plugin: **`a71d 3d59 230a 6670`**. An Echo pins it at the first
-install and takes updates only with it.
-
-## In Home Assistant
-
-| Entity | What it says |
-|---|---|
-| `binary_sensor.<echo>_plugin_<n>_speaker_id_voice_1` | **on**: the last judged request was Voice 1. It stays on until another voice, an unknown or a too short request comes |
-| `binary_sensor.<echo>_plugin_<n>_speaker_id_voice_2` | the same for Voice 2 |
-| `binary_sensor.<echo>_plugin_<n>_speaker_id_voice_3` | the same for Voice 3 |
-| `sensor.<echo>_plugin_<n>_speaker_id_speaker` | the **name** of the last speaker (or `unknown`) as text — changes only when the speaker changes |
-| `sensor.<echo>_plugin_<n>_speaker_id_statistics` | the card's statistics row. It changes after **every** judged request, so it is also the trigger for "each time someone speaks" |
-
-| Action | |
-|---|---|
-| `esphome.<echo>_p<n>_speaker_id_enroll_1` (`_2`, `_3`) | **Enroll voice 1** (2, 3): register that slot — see [below](#recognition-mode-and-enrolling-voices) |
-| `esphome.<echo>_p<n>_speaker_id_forget_1` (`_2`, `_3`) | **Forget voice 1** (2, 3): frees that place |
-| `esphome.<echo>_p<n>_speaker_id_reset` | **Forget all voices**: all voices, the unknown ones and the counters |
-
-`<echo>` is your Echo's name in Home Assistant (as in `media_player.<echo>`), `<n>` the number hassmic gave the plugin
-on that Echo. The easiest way to the real ids: **Settings → Devices & services → Entities**, search `speaker_id`.
-The same actions are the **Run** buttons on the card; each wants a second press within 10 s.
-
-## The plugin's card
-
-```
-Voice 1          On
-Voice 2          Off
-Voice 3          Off
-Statistics       148 requests · 137 known · 10 unknown · 1 too short | Anna 95 · Max 41 · Voice 3 free
-                 | 2 unknown kept | last: Max, likeness 59, 2.6 s
-Forget voice 1   [Run]
-Forget voice 2   [Run]
-Forget voice 3   [Run]
-Forget all voices [Run]
-```
-
-- **known / unknown / too short**: how every request since the start (or the last "Forget all") was judged.
-- **Anna 95**: the voice's name and how often it was heard; **free**: a place nobody holds.
-- **unknown kept**: unknown requests waiting to become a new voice.
-- **last**: the last request, its likeness with the voice it was given (or the nearest one), and how long the Echo
-  worked on it.
+1. Get the signed `speaker-id-<version>.hmp` from [this fork's releases](https://github.com/calexandru2018/hassmic-plugin-speaker-id/releases).
+   If there is no package yet, wait for a release or [build a private test package](docs/BUILD.md#build-a-private-test-package).
+   The CI artifact named `program` is an unpackaged ARM binary.
+2. On the Echo's settings page, open **Plugins**. Enable **Plugins** and **Community plugins**,
+   select **Install from file** and choose the `.hmp`.
+3. Check the permissions and signing key before confirming with the Echo's action button.
+   For a package released by **this fork**, the author fingerprint is **`2216 69e2 b2ee 32a4`**
+   ([public key](keys/author.pub)). A private build has its own fingerprint.
+   The first install pins the key. If the fingerprint differs from the one you expect, stop.
+   An installation signed by another author cannot take this fork's package as an in-place update.
+4. On the plugin card, select **Voice model → ECAPA-TDNN 512 (fp16, 12.5 MB)** or upload
+   [the bundled model](models/ecapa512_fp16.spk). Wait for **Statistics** to show the request counts.
+5. Choose **Recognition mode**. For a fixed list of speakers, select **enrolled** before anyone starts speaking.
+   For **automatic**, watch which voice lights up as people speak and label the slots on the card.
 
 ## Recognition mode and enrolling voices
 
-The **Recognition mode** setting has two values:
+Enrollment works in either mode. A manually enrolled voice keeps its three samples until you replace or forget it,
+or the model changes. To enroll a speaker in slot 1, follow these steps.
 
-- **Automatic** (default) — learns voices by itself from ordinary requests, as above. No setup.
-- **Enrolled** — recognizes *only* voices you register, and never learns from ordinary requests, so the TV, guests
-  and anyone unenrolled always read as `unknown`. The mode to pick when you want just the people of the house
-  recognized and nothing else.
+1. Set **Voice 1 name** to the label you want Home Assistant to receive. Press **Enroll voice 1** once.
+   Wait for `Enrolling Voice 1: 0/3` in **Statistics**.
+2. Have the same person make three different, complete requests within **two minutes**. Start each
+   request after arming. Aim for two to four seconds of clear speech. Watch for `1/3` and `2/3`.
+3. Look for **`Voice 1 enrolled (3/3)`**. Only a confirmed save replaces the old voice.
+   Make one more request to check that **Speaker** shows the label and **Voice 1** turns on.
 
-**To enrol a voice** (works in either mode — an enrolled voice is never changed by ordinary requests):
+During enrollment, **Speaker** reads `unknown` and all voice sensors are off. Training requests
+do not count as ordinary requests. If a capture is rejected, read the reason and try another request
+before the timer expires. If the card says `enrollment not saved`, arm the slot again and start over.
 
-1. Press **Enroll voice 1** (the `enroll_1` action, on the card or from Home Assistant). The statistics row shows
-   `Enrolling Voice 1: 0/3`.
-2. Talk to the Echo **three times** with ordinary complete requests ("Alexa, what's the weather?") — no special
-   phrase. Each accepted one moves it to `1/3`, `2/3`, `3/3`.
-3. On the third it checks the three sound like one person, are distinct from your other enrolled voices, and are
-   clear enough, then saves: `Voice 1 enrolled (3/3)`.
+Press the **same Enroll button again to cancel**. Switching modes, restarting or changing the model
+also discards unfinished enrollment. Switching modes clears the pool of unknown samples.
+Previously learned automatic voices remain stored but are ignored in enrolled mode.
+Loading a model with a different CRC clears all voice profiles.
 
-Press **Enroll voice 1** again to cancel; it also cancels itself after **2 minutes**, on a restart, or if the model
-changes. A muted, too-short, clipped, incomplete, or too-similar request is rejected with the reason on the card —
-just try again. Nothing is saved until the third request succeeds, so a cancel or a failure leaves any previous
-voice in that slot untouched. No audio is kept — only the voice print.
+See [Tuning and recipes](docs/TUNING.md#recognition-modes) for migration, rejection reasons and thresholds.
 
-See [Recognition modes & enrolling](docs/TUNING.md#recognition-modes) for every rejection reason and the thresholds
-that govern it.
+## In Home Assistant
+
+Find the real entity IDs under **Settings → Devices & services → Entities** by searching for
+`speaker_id`. Check **Developer tools → Actions** for the commands. The examples use the
+placeholder node `my_echo`. The [SDK](sdk/PROTOCOL.md#home-assistant-capabilities-haentities-haactions)
+uses the length of the plugin ID, so `speaker-id` gives **10** on every Echo.
+
+| Entity | Meaning |
+|---|---|
+| `binary_sensor.my_echo_plugin_10_speaker_id_voice_1` | On when the last judged request matched slot 1. Slots 2 and 3 end in `_voice_2` and `_voice_3`. |
+| `sensor.my_echo_plugin_10_speaker_id_speaker` | The slot's configured name or literal `unknown`. The **Name of an unknown voice** setting affects the statistics text. |
+| `sensor.my_echo_plugin_10_speaker_id_statistics` | Request counts, slot counts, last result, action prompts and enrollment progress. |
+
+| Action | How to use it |
+|---|---|
+| `esphome.my_echo_p10_speaker_id_enroll_1` | Press once to arm slot 1. Press again to cancel. Use `_2` or `_3` for another slot. |
+| `esphome.my_echo_p10_speaker_id_forget_1` | Press twice within 10 seconds to free a slot and clear the unknown pool. Also available for slots 2 and 3. |
+| `esphome.my_echo_p10_speaker_id_reset` | Press twice within 10 seconds to clear all voices, pooled samples and counters. |
+
+These actions also have **Run** buttons on the plugin card. Use distinct labels for each voice and
+avoid `unknown` and `unavailable`, which Home Assistant treats specially.
+
+### Check the first result
+
+Open the plugin card and make a request after enrollment. For example, a match in slot 1 might show
+`1 requests · 1 known · 0 unknown · 0 too short` followed by `Voice 1 1`, the other slots
+and `last: Voice 1, likeness 74, 1.2 s`. The time is processing time. A free slot has no profile.
+In automatic mode, `unknown kept` counts prints waiting to form a new voice.
 
 ## Automations
 
-The idea in one line: **a voice sensor turns on when that person speaks**, and stays on until someone else does.
-Home Assistant does the rest. The simplest example follows — written for an Echo called `my_echo` with the plugin as
-number `1`; put in your own ids from the table above. **[More recipes in Tuning](docs/TUNING.md#automations)**: count
-each person's requests, turn the volume down for a child, and the thresholds that tune it all.
-
 ### Greet a person when it is their turn
 
-Fires when the speaker **changes** to Voice 1: two requests of Voice 1 in a row turn it on once.
+This example fires when Voice 1 goes from off to on. Consecutive requests by the same person
+keep the sensor on. See [more recipes](docs/TUNING.md#automations) for name changes, repeated
+requests and volume control. Replace the example entity IDs with yours.
 
 ```yaml
 alias: "Speaker ID: greet Voice 1"
 triggers:
   - trigger: state
-    entity_id: binary_sensor.my_echo_plugin_1_speaker_id_voice_1
+    entity_id: binary_sensor.my_echo_plugin_10_speaker_id_voice_1
     from: "off"
     to: "on"
 actions:
@@ -162,31 +108,42 @@ actions:
     target:
       entity_id: assist_satellite.my_echo_assist_satellite
     data:
-      message: "Hello, Anna"
+      message: "Welcome back"
 mode: single
 ```
 
-> [!NOTE]
-> The answer comes 1–3 s after the request ends, often while the reply already plays. Use it for what comes next,
-> not to change the reply to that very request.
+## How it works
 
-## Limits
+The diagram shows automatic learning with the default four-second speech limit.
 
-- Voices are numbered in the order they are first heard; which one is whom you see when they light up.
-- Three places. A guest who talks three times takes a free one: **Forget voice N** frees it again.
-- Short commands under about 1.5 s of speech are less sure; under 1 s they are not judged.
-- Each Echo learns its own voices: another Echo starts from nothing.
-- Not a lock, not a proof (see the caution at the top).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/overview-dark.svg">
+  <img alt="A request goes from the Echo to Home Assistant as always. hassmic hands Speaker ID a one-way copy of its audio. On the Echo, Speaker ID cuts the silence, makes a voice print with ECAPA-TDNN and compares it with up to 8 samples of each of three voices. Home Assistant gets Voice 1, 2 or 3 turned on, and the plugin's card shows the statistics." src="docs/img/overview-light.svg">
+</picture>
 
-## Privacy
+1. hassmic sends the original request to Home Assistant and gives the plugin a one-way copy.
+   The plugin cannot change the request or the assistant's reply. Recognition finishes after
+   the request ends, so use the result for what happens next.
+2. Speaker ID skips the lead-in, trims silence and uses up to **Longest speech used**.
+   Less than one second of speech counts as too short and clears the speaker. Muted requests
+   and requests with dropped audio leave the previous result unchanged.
+3. [WeSpeaker ECAPA-TDNN](models/SOURCE.md) produces a 192-number voice print.
+   The plugin averages the two closest samples of each eligible voice, using one if there is only one.
+   It reports likeness on a 0–100 scale. A score of 70 does not mean a 70% chance of being right.
+4. To identify a speaker, the best score must reach **Threshold** and lead the next by at least
+   0.10 in raw cosine similarity. A close contest above threshold gives `unknown` without learning.
+   In automatic mode, clear matches can refresh automatic profiles and below-threshold requests
+   can form a new voice in a free slot.
 
-- **What it hears**: each request said to this Echo after the wake word or the button, as a copy. Nothing between
-  requests, nothing while the microphones are off.
-- **What it keeps**: up to 8 voice prints per voice and 8 unknown ones (192 numbers each, int8) and the counters:
-  at most 6.4 kB on the Echo, written at most once a minute. No audio, no words.
-- **What it sends**: the three sensors and the statistics row to Home Assistant, through hassmic. It has no network
-  of its own (no `net.*` capability).
-- **Its log**: one line per request with the seconds of speech and the likeness with each voice, numbers only.
+## Privacy and storage
+
+- The plugin has no network capability. It processes only the request audio supplied by hassmic.
+  Your normal Assist pipeline still receives that audio.
+- On each Echo, the profile record stores counters, up to eight prints per voice and up to eight
+  unknown prints in **6,460 bytes at most**. Ordinary saves are batched. Enrollment and confirmed
+  forget/reset actions request an immediate write, and the plugin saves pending changes on stop.
+- Home Assistant receives the three voice states, speaker label and statistics. Labels and likeness
+  scores can also appear in logs. Keep this in mind when sharing logs or screenshots.
 
 ## Licence
 
