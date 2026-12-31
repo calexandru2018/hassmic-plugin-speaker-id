@@ -22,6 +22,7 @@ of processing per second of speech on an Echo Dot 5. Treat that as a rough estim
 this fork. Other models may take longer.
 
 1. Get the signed `speaker-id-X.Y.Z.hmp` (for example, `speaker-id-0.5.0.hmp`) from [this fork's releases](https://github.com/calexandru2018/hassmic-plugin-speaker-id/releases).
+   Choose a final release for normal use. Alpha, beta and release candidate builds are marked **Pre-release**.
    The integer filename (for example, `speaker-id-6.hmp`) is an identical copy for the hassmic index. Install only one.
    If there is no package yet, wait for a release or [build a private test package](docs/BUILD.md#build-a-private-test-package).
    The CI artifact named `program` is an unpackaged ARM binary.

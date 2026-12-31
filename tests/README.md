@@ -24,8 +24,9 @@ network access or ONNX download is needed for the suite.
 
 Run `make release-test` to check workflow triggers, sign reproducible packages with
 a throwaway key and verify the dotted installer and index copy are identical.
-It also tests invalid tags and manifest versions, plus the index URL and tag
-used for provenance checks with a stand-in index.
+It tests invalid tags and manifest versions, plus the index URL and tag used
+for provenance checks with a stand-in index. A simulated GitHub CLI checks
+the release title and flags for final, alpha, beta and release candidate builds.
 
 ## V3 and V4 error bound
 

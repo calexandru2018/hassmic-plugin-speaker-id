@@ -4,7 +4,7 @@
 # itself, on the PC and as the ARM program under qemu, against a stand-in hassmic (tools/broker_test.py, LibriSpeech
 # voices in tests/data/): three voices learned with no enrolment, told apart, Forget, a restart, the stored voices of
 # every older version kept.  And sdk/ has to be hassmic's, at the commit sdk/VERSION names.
-# A tag X.Y.Z releases: release.yml calls this first (workflow_call) and releases only once it passed.
+# Final and numbered preview tags release through the same checks. release.yml calls this first (workflow_call) and releases only once it passed.
 # Every action is pinned by its commit (the tag it was in a comment beside it): a tag moved in the action's own
 # repository changes nothing that runs here.  Raise them by hand.
 name: build

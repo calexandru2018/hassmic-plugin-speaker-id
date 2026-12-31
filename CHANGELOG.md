@@ -6,7 +6,8 @@ that increases with each update. Entries through 0.4.0 describe upstream release
 ## 0.5.0 (6) — unreleased
 
 - Use dotted release tags and installer filenames. The first fork release
-  uses tag `0.5.0` and installer `speaker-id-0.5.0.hmp`.
+  targets tag `0.5.0` and installer `speaker-id-0.5.0.hmp`.
+- Publish numbered alpha, beta and release candidate builds as GitHub prereleases.
 - Added optional enrollment for three voice slots, a speaker name sensor and
   an enrolled-only recognition mode. Automatic learning remains the default.
 - Added V4 profile flags within the previous 6,460-byte maximum. Older voices

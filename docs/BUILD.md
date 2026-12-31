@@ -29,16 +29,30 @@ Upload the [model](../models/ecapa512_fp16.spk) separately on the plugin card.
 
 ## Publishing a release
 
-Use a numeric `X.Y.Z` tag without a prefix, leading zeros or suffixes. The tag must
-match `version_name` exactly. For example, tag `0.5.0` produces **Speaker ID 0.5.0**.
-A branch push only runs CI.
+Use [Semantic Versioning](https://semver.org/) for the public interface described
+in the README and manifest, including Home Assistant entities, actions and settings.
+A release tag must match `version_name` exactly. Use `X.Y.Z` for a final release.
+For a preview, append `-alpha.N`, `-beta.N` or `-rc.N`. The components are decimal
+integers without leading zeros. Omit the `v` prefix and build metadata. The Echo
+allows up to 24 characters. A branch push only runs CI.
+
+GitHub marks all three preview types as prereleases and excludes them from Latest.
+The following example shows how the update counter progresses if you publish each
+stage. You can skip any preview stage.
+
+| Example tag and display version | Internal version | GitHub release |
+| --- | ---: | --- |
+| `0.6.0-alpha.1` | 7 | Prerelease |
+| `0.6.0-beta.1` | 8 | Prerelease |
+| `0.6.0-rc.1` | 9 | Prerelease |
+| `0.6.0` | 10 | Final |
 
 For each release, update both manifest fields and the changelog in a PR.
 
 - `version_name` is the public version shown on the Echo. Increase the patch for
   fixes, the minor for features and the major for a breaking release.
 - `version` is the integer hassmic checks for updates. Increase it on every
-  release, even for a patch. For example, `0.5.0` uses `6` and `0.5.1` would use `7`.
+  published build, including previews and patches. Never reuse a published version.
 
 Before tagging, configure the GitHub **release** environment with the
 `PLUGIN_SIGNING_KEY` environment secret. Its value is the base64 encoding of the

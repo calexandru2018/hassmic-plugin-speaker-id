@@ -1,4 +1,4 @@
-# A numeric X.Y.Z tag runs the same checks as a pull request. The release job then rebuilds
+# Final and numbered alpha, beta and rc tags run the PR checks. The release job rebuilds
 # the ARM program, checks its digest, signs the package and attests it before publishing.
 # The primary installer uses X.Y.Z. The index copy uses the manifest's integer version.
 # The plugin index lists a version only with that
@@ -38,6 +38,9 @@ on:
   push:
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
 
 permissions:
   contents: read
@@ -103,7 +106,11 @@ jobs:
         run: |
           name=$(python3 -c 'import json; print(json.load(open("manifest.json"))["name"])')
           cp "$BUNDLE" "$PACKAGE.sigstore.json"
-          gh release create "$GITHUB_REF_NAME" dist/* --title "$name $GITHUB_REF_NAME" --generate-notes
+          flags=()
+          if [[ $GITHUB_REF_NAME == *-* ]]; then
+            flags=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$name $GITHUB_REF_NAME" "${flags[@]}" --generate-notes
       - name: Attest and publish (dry run)
         if: ${{ env.ACT }}
         run: ls -l dist

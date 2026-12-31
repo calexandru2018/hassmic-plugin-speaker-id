@@ -81,7 +81,12 @@ def F(path, old, new):
     return {path: (old, new)}
 
 
-RELEASE_TAGS = "    tags:\n      - '[0-9]+.[0-9]+.[0-9]+'\n"
+RELEASE_TAGS = """    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
+"""
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 IMPOSTOR = "c7d749a2d57b4b375d1ebcd17cfbfb60c676f18e"      # served by GitHub as an actions/checkout commit, on none of its refs
 PKG_SHA = '          [[ $sha =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the build job\'s artifact holds no SHA-256 of its program ($id.sha256)"; exit 1; }\n'
@@ -113,8 +118,14 @@ breaks = {
     "compat: floating checkout": ("every action by the one commit ACTIONS names", F(COMPAT, CHECKOUT, "actions/checkout@v7")),
     # release.yml as a whole
     "release: env for all jobs": ("nothing for all jobs", R("permissions:\n  contents: read\n\njobs:", "permissions:\n  contents: read\n\nenv:\n  X: y\n\njobs:")),
-    "release: a second tag pattern": ("release.yml runs only for numeric X.Y.Z tags", R(RELEASE_TAGS, RELEASE_TAGS + "      - 'x*'\n")),
-    "release: legacy tag": ("release.yml runs only for numeric X.Y.Z tags", R(RELEASE_TAGS, "    tags: ['v*']\n")),
+    "release: a second tag pattern": ("release.yml runs only for final and numbered preview tags", R(RELEASE_TAGS, RELEASE_TAGS + "      - 'x*'\n")),
+    "release: missing alpha trigger": ("release.yml runs only for final and numbered preview tags",
+                                       R("-alpha.[0-9]+", "-preview.[0-9]+")),
+    "release: preview published as final": ("Publish marks only previews as prereleases",
+                                            R("flags=(--prerelease --latest=false)", "flags=()")),
+    "release: final published as preview": ("Publish marks only previews as prereleases",
+                                            R("flags=()", "flags=(--prerelease --latest=false)")),
+    "release: legacy tag": ("release.yml runs only for final and numbered preview tags", R(RELEASE_TAGS, "    tags: ['v*']\n")),
     "release: the checks called with an input": ("the checks are build.yml, called",
                                                  R("    uses: ./.github/workflows/build.yml\n", "    uses: ./.github/workflows/build.yml\n    with:\n      x: y\n")),
     "release: the workflow's permissions write": ("the workflow's permissions: read", R("permissions:\n  contents: read\n\njobs:", "permissions:\n  contents: write\n\njobs:")),

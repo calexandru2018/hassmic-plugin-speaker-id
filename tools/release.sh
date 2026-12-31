@@ -6,7 +6,7 @@
 #
 #   tools/release.sh TAG OWNER/REPOSITORY KEY DIST [PROGRAM_SHA256]
 #
-# TAG the tag (the manifest's version_name, X.Y.Z), OWNER/REPOSITORY the GitHub repository (the manifest's source has to be
+# TAG the tag (the manifest's version_name, including any preview suffix), OWNER/REPOSITORY the GitHub repository (the manifest's source has to be
 # https://github.com/OWNER/REPOSITORY: the index takes a package from its source's releases only, and the attestation
 # names that repository), KEY your author key (its public half has to be keys/author.pub: an Echo takes updates only
 # from the key it pinned), DIST a folder for the package and its description.  PROGRAM_SHA256 (64 hex digits; required

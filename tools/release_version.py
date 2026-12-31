@@ -10,8 +10,11 @@ def release_version(manifest):
         sys.exit("manifest version must be an integer from 1 to 1000000000")
     name = manifest.get("version_name")
     component = r"(?:0|[1-9][0-9]*)"
-    if not isinstance(name, str) or not re.fullmatch(rf"{component}\.{component}\.{component}", name):
-        sys.exit("manifest version_name must be X.Y.Z with no prefix, suffix or leading zeros")
+    pattern = rf"{component}\.{component}\.{component}(?:-(?:alpha|beta|rc)\.{component})?"
+    # hassmic's plugin_store.h reserves 25 bytes including the string terminator.
+    if not isinstance(name, str) or len(name) > 24 or not re.fullmatch(pattern, name):
+        sys.exit("manifest version_name must be X.Y.Z optionally followed by -alpha.N, -beta.N or -rc.N "
+                 "(24 characters maximum, no leading zeros)")
     return name
 
 

@@ -87,9 +87,21 @@ for what, kw, said in (("another dotted version", {"tag": other_tag}, "manifest.
                        ("no SHA-256 in the release job", {"job": "release"}, "the release job gives")):
     rc, pkg, err = release(**kw)
     check(rc != 0 and said in err and not pkg, f"refused: {what} ({err.strip().splitlines()[-1][:160] if err.strip() else 'no word'})")
+# A preview must survive signing, including the full suffix in its filename and display name.
+for tag in ("0.5.0-alpha.1", "0.5.0-beta.2", "0.5.0-rc.10"):
+    with open(os.path.join(tree, "manifest.json"), "w") as f:
+        json.dump(dict(m, version_name=tag), f)
+    rc, pkg, err = release(tag=tag)
+    check(rc == 0 and pkg.endswith(f"/{ID}-{tag}.hmp"), f"preview installer for {tag}")
+    if rc == 0:
+        with __import__("tarfile").open(pkg) as t:
+            preview = json.load(t.extractfile("manifest.json"))
+        check(preview["version_name"] == tag, f"signed preview manifest preserves {tag}")
+
 # Matching the tag alone must never allow malformed metadata into package paths.
 for invalid in ("", "1.2", "1.2.3.4", "v1.2.3", "01.2.3", "1.02.3", "1.2.03", "1.2.3-rc1",
-                "1.2.3+build", "1.2.3\n", "../1.2.3", "1.x.3", 123, None):
+                "1.2.3-alpha", "1.2.3-beta.01", "1.2.3-RC.1", "1.2.3-preview.1", "1.2.3-rc.1.2",
+                "1.2.3-alpha.-1", "1.2.3-rc.1+build", "1.2.3-alpha.1234567890123", "1.2.3+build", "1.2.3\n", "../1.2.3", "1.x.3", 123, None):
     with open(os.path.join(tree, "manifest.json"), "w") as f:
         json.dump(dict(m, version_name=invalid), f)
     rc, pkg, err = release(tag=str(invalid))
